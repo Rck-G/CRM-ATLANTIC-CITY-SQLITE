@@ -161,16 +161,6 @@ Consulte `docs/REVISION_TECNICA_Y_MEJORAS.md` para el resumen de hallazgos, corr
 
 Consulte `docs/DESPLIEGUE_RAILWAY.md` y `RAILWAY_VARIABLES.example.txt`. Para producción es obligatorio montar un volumen persistente en `/data` y configurar secretos propios. El respaldo SQLite incluido debe transferirse de forma privada; no subirlo a GitHub.
 
-## Versión 2.2.0
-
-Esta versión incorpora asignación automática de beneficios por nivel VIP, conciliación segura de asignaciones al iniciar, estadísticas de clientes/ventas/tickets en el dashboard y pruebas de elegibilidad. Al iniciar con una base de datos existente, los beneficios disponibles que no coincidan con el nivel del cliente se marcan como `REVOKED` sin borrar los canjes ni el historial.
-
-- `docs/CORRECCION_MODULOS_2.3.2.md`: corrección de configuración de módulos administrativos.
-
-## Actualización 2.4.0
-
-Consulte `docs/ACTUALIZACION_2.4.0.md` para el alcance ejecutado, las pruebas verificadas y los pendientes antes de producción.
-
 ## Actualización 2.0.0
 
 Esta versión amplía los dashboards de `ADMIN`, `MARKETING` y `EMPLOYEE` mediante el endpoint autenticado `/api/analytics/summary`. Los indicadores se calculan con consultas sobre las tablas existentes; no se agregan datos de demostración ni se ejecutan seeds durante la actualización.
@@ -181,5 +171,3 @@ Esta versión amplía los dashboards de `ADMIN`, `MARKETING` y `EMPLOYEE` median
 - **CLIENT:** conserva el portal y dashboard de actividad propia existente.
 - **Temas:** reglas finales centralizadas para superficies, textos, formularios, selectores, tablas, modales, notificaciones, estados y navegación lateral en modo claro y oscuro.
 - **Roles:** se mantienen los cuatro roles realmente presentes en el esquema (`ADMIN`, `MARKETING`, `EMPLOYEE`, `CLIENT`). No se inventan roles de Gerencia o Atención al Cliente porque no existen en la base incluida.
-
-Consulta `docs/ACTUALIZACION_2.0.0.md` para los cambios, comprobaciones y limitaciones de esta entrega.
