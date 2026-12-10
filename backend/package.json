@@ -2,13 +2,14 @@
   "name": "crm-atlantic-city",
   "version": "2.0.0",
   "private": true,
-  "description": "CRM Atlantic City - Node.js, Express y SQLite",
+  "description": "CRM Atlantic City - centros de operaciones multirol y sistema de temas unificado",
   "main": "backend/src/app.js",
   "scripts": {
     "start": "node src/app.js",
     "dev": "nodemon src/app.js",
     "seed:demo": "node scripts/seed-demo.js",
-    "test:sqlite": "node scripts/test-sqlite.js"
+    "test:sqlite": "node scripts/test-sqlite.js",
+    "restore:sqlite": "node scripts/restore-sqlite.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",

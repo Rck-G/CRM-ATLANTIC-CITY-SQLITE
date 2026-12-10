@@ -15,8 +15,13 @@ const { sql } = db;
 const PORT = Number(process.env.PORT || 3000);
 
 if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
-  console.warn('ADVERTENCIA: JWT_SECRET debe tener al menos 32 caracteres aleatorios.');
+  const message = 'JWT_SECRET debe tener al menos 32 caracteres aleatorios.';
+  if (process.env.NODE_ENV === 'production') throw new Error(message);
+  console.warn('ADVERTENCIA: ' + message);
 }
+
+// Railway y otros PaaS terminan TLS en un proxy y enrutan al puerto asignado.
+app.set('trust proxy', process.env.TRUST_PROXY === 'true' ? 1 : false);
 
 app.disable('x-powered-by');
 
@@ -108,7 +113,7 @@ async function audit(u, action, resource, rid, outcome = 'SUCCESS') {
 
 app.get('/api/health', asyncRoute(async (req, res) => {
   const h = await db.health();
-  res.status(h.ok ? 200 : 503).json(h);
+  res.status(h.ok ? 200 : 503).json({ ...h, version: '2.0.0' });
 }));
 
 app.get('/api/auth/bootstrap-status', asyncRoute(async (req, res) => {
@@ -264,6 +269,7 @@ app.get('/api/profile', asyncRoute(async (req, res) => {
   const r = await db.query(
     `SELECT u.id,u.name,u.email,COALESCE(u.phone,c.phone) AS phone,u.role,u.client_id,
             c.dni,c.first_name AS firstName,c.last_name AS lastName,c.birth_date AS birthDate,
+            c.vip_tier AS vipTier,c.vip_score AS vipScore,
             c.preferences,c.consent_marketing AS consentMarketing
      FROM dbo.users u
      LEFT JOIN dbo.clients c ON c.id=u.client_id
@@ -793,7 +799,7 @@ app.patch('/api/reservations/:rid/status', roles('ADMIN', 'EMPLOYEE'), asyncRout
   res.json({ message: 'Estado de reserva actualizado' });
 }));
 
-app.get('/api/clients/:cid', asyncRoute(async (req, res) => {
+app.get('/api/clients/:cid', roles('ADMIN', 'EMPLOYEE', 'MARKETING', 'CLIENT'), asyncRoute(async (req, res) => {
   if (req.user.role === 'CLIENT' && req.user.client_id !== req.params.cid) {
     return res.status(403).json({ error: 'Permisos insuficientes' });
   }
@@ -936,6 +942,58 @@ function tierFor(points, tiers) {
   return chosen;
 }
 
+// Mantiene el ciclo de vida de campañas según su ventana de vigencia.
+async function refreshCampaignStatuses() {
+  await db.query(`UPDATE campaigns SET status='ACTIVE',updated_at=CURRENT_TIMESTAMP
+    WHERE status='SCHEDULED' AND starts_at IS NOT NULL AND datetime(starts_at)<=datetime('now')
+      AND (ends_at IS NULL OR datetime(ends_at)>=datetime('now'))`);
+  await db.query(`UPDATE campaigns SET status='FINISHED',updated_at=CURRENT_TIMESTAMP
+    WHERE status IN ('ACTIVE','SCHEDULED') AND ends_at IS NOT NULL AND datetime(ends_at)<datetime('now')`);
+}
+
+// Asigna automáticamente beneficios activos que correspondan al nivel vigente.
+// La restricción UNIQUE(client_id, benefit_id) evita duplicados al recalcular o reintentar.
+async function assignEligibleBenefits(clientId, tier) {
+  // Revoca solo asignaciones aún no canjeadas que ya no corresponden al nivel.
+  // Los canjes históricos se conservan intactos para auditoría.
+  await db.query(`UPDATE benefit_assignments SET status='REVOKED'
+    WHERE client_id=@cid AND status='AVAILABLE'
+      AND EXISTS (SELECT 1 FROM benefits b WHERE b.id=benefit_assignments.benefit_id
+        AND b.tier IS NOT NULL AND b.tier<>'' AND b.tier<>@tier)`, { cid: clientId, tier });
+  await db.query(`UPDATE benefit_assignments SET status='REVOKED'
+    WHERE client_id=@cid AND status='AVAILABLE'
+      AND EXISTS (SELECT 1 FROM benefits b WHERE b.id=benefit_assignments.benefit_id
+        AND b.campaign_id IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM campaigns c WHERE c.id=b.campaign_id
+          AND c.status='ACTIVE'
+          AND (c.target_tier IS NULL OR c.target_tier='' OR c.target_tier=@tier)
+          AND (c.starts_at IS NULL OR datetime(c.starts_at)<=datetime('now'))
+          AND (c.ends_at IS NULL OR datetime(c.ends_at)>=datetime('now'))))`, { cid: clientId, tier });
+  // Si el cliente recupera un nivel, restaura la asignación revocada si sigue vigente.
+  await db.query(`UPDATE benefit_assignments SET status='AVAILABLE'
+    WHERE client_id=@cid AND status='REVOKED'
+      AND EXISTS (SELECT 1 FROM benefits b WHERE b.id=benefit_assignments.benefit_id
+        AND b.status='AVAILABLE' AND (b.tier IS NULL OR b.tier='' OR b.tier=@tier)
+        AND (b.campaign_id IS NULL OR EXISTS (SELECT 1 FROM campaigns c WHERE c.id=b.campaign_id AND c.status='ACTIVE' AND (c.target_tier IS NULL OR c.target_tier='' OR c.target_tier=@tier) AND (c.starts_at IS NULL OR datetime(c.starts_at)<=datetime('now')) AND (c.ends_at IS NULL OR datetime(c.ends_at)>=datetime('now'))))
+        AND (b.valid_from IS NULL OR date(b.valid_from)<=date('now'))
+        AND (b.valid_until IS NULL OR date(b.valid_until)>=date('now'))
+        AND (b.max_redemptions IS NULL OR b.redeemed_count<b.max_redemptions))`, { cid: clientId, tier });
+  const result = await db.query(
+    `INSERT OR IGNORE INTO benefit_assignments(id,client_id,benefit_id,assigned_at,status)
+     SELECT 'ASG-' || lower(hex(randomblob(12))), @cid, b.id, CURRENT_TIMESTAMP, 'AVAILABLE'
+     FROM benefits b
+     WHERE b.status='AVAILABLE'
+       AND (b.tier IS NULL OR b.tier='' OR b.tier=@tier)
+       AND (b.campaign_id IS NULL OR EXISTS (SELECT 1 FROM campaigns c WHERE c.id=b.campaign_id AND c.status='ACTIVE' AND (c.target_tier IS NULL OR c.target_tier='' OR c.target_tier=@tier) AND (c.starts_at IS NULL OR datetime(c.starts_at)<=datetime('now')) AND (c.ends_at IS NULL OR datetime(c.ends_at)>=datetime('now'))))
+       AND (b.valid_from IS NULL OR date(b.valid_from)<=date('now'))
+       AND (b.valid_until IS NULL OR date(b.valid_until)>=date('now'))
+       AND (b.max_redemptions IS NULL OR b.redeemed_count < b.max_redemptions)
+       AND NOT EXISTS (SELECT 1 FROM benefit_assignments a WHERE a.client_id=@cid AND a.benefit_id=b.id)`,
+    { cid: clientId, tier }
+  );
+  return Number(result.rowsAffected?.[0] || 0);
+}
+
 app.get('/api/loyalty/config', roles('ADMIN'), asyncRoute(async (req, res) => {
   const [tiers, rules] = await Promise.all([
     loyaltyTiers(),
@@ -1062,8 +1120,9 @@ app.post('/api/clients/:cid/loyalty/tier', roles('ADMIN'), asyncRoute(async (req
     );
 
     await tx.commit();
+    const benefitsAssigned = await assignEligibleBenefits(req.params.cid, tier);
     await audit(req.user.id, 'VIP_TIER_MANUALLY_SET', 'clients', req.params.cid);
-    res.json({ message: 'Nivel actualizado manualmente', tier, mode: 'MANUAL' });
+    res.json({ message: 'Nivel actualizado manualmente', tier, mode: 'MANUAL', benefitsAssigned });
   } catch (e) {
     await tx.rollback();
     throw e;
@@ -1105,8 +1164,9 @@ app.delete('/api/clients/:cid/loyalty/tier-override', roles('ADMIN'), asyncRoute
     );
 
     await tx.commit();
+    const benefitsAssigned = await assignEligibleBenefits(req.params.cid, tier);
     await audit(req.user.id, 'VIP_TIER_AUTO_RESTORED', 'clients', req.params.cid);
-    res.json({ message: 'Asignación automática reactivada', tier });
+    res.json({ message: 'Asignación automática reactivada', tier, benefitsAssigned });
   } catch (e) {
     await tx.rollback();
     throw e;
@@ -1178,8 +1238,9 @@ app.post('/api/clients/:cid/loyalty/points', roles('ADMIN'), asyncRoute(async (r
     }
 
     await tx.commit();
+    const benefitsAssigned = await assignEligibleBenefits(req.params.cid, tier);
     await audit(req.user.id, 'LOYALTY_POINTS_ADJUSTED', 'clients', req.params.cid);
-    res.json({ message: 'Puntos ajustados', points: nextScore, tier });
+    res.json({ message: 'Puntos ajustados', points: nextScore, tier, benefitsAssigned });
   } catch (e) {
     await tx.rollback();
     throw e;
@@ -1236,6 +1297,7 @@ app.post('/api/vip/recalculate', roles('ADMIN', 'MARKETING'), asyncRoute(async (
       }
 
       await tx.commit();
+      for (const x of results) await assignEligibleBenefits(x.clientId, x.tier);
       await audit(req.user.id, 'VIP_RECALCULATED', 'clients', results.length);
     } catch (e) {
       await tx.rollback();
@@ -1251,36 +1313,215 @@ app.get('/api/my/benefits', asyncRoute(async (req, res) => {
     return res.status(403).json({ error: 'Esta consulta está disponible para cuentas de cliente' });
   }
 
+  const client = await db.query('SELECT vip_tier FROM clients WHERE id=@cid', { cid: req.user.client_id });
+  if (!client.recordset.length) return res.status(404).json({ error: 'Ficha de cliente no encontrada' });
+  await assignEligibleBenefits(req.user.client_id, client.recordset[0].vip_tier || null);
   const r = await db.query(
     `SELECT b.id,b.name,b.description,b.code,b.tier,b.valid_from,b.valid_until,
             b.status AS benefit_status,ba.status AS assignment_status,ba.assigned_at,ba.redeemed_at
      FROM benefit_assignments ba
      INNER JOIN benefits b ON b.id=ba.benefit_id
-     WHERE ba.client_id=@cid
+     WHERE ba.client_id=@cid AND (b.tier IS NULL OR b.tier='' OR b.tier=@tier)
      ORDER BY CASE ba.status WHEN 'AVAILABLE' THEN 0 ELSE 1 END,ba.assigned_at DESC`,
-    { cid: req.user.client_id }
+    { cid: req.user.client_id, tier: client.recordset[0].vip_tier || null }
   );
   res.json(r.recordset);
 }));
 
-app.get('/api/analytics/summary', asyncRoute(async (req, res) => {
-  const q = await db.query(
-    `SELECT
-       (SELECT COUNT_BIG(*) FROM dbo.clients) clients,
-       (SELECT COUNT_BIG(*) FROM dbo.clients WHERE vip_tier<>'SILVER') vip,
-       (SELECT COALESCE(SUM(amount),0) FROM dbo.sales WHERE status='PAID') sales,
-       (SELECT COUNT_BIG(*) FROM dbo.sales) salesCount,
-       (SELECT COUNT_BIG(*) FROM dbo.reservations WHERE status IN ('PENDING','CONFIRMED')) reservations,
-       (SELECT COUNT_BIG(*) FROM dbo.tickets WHERE status NOT IN ('RESOLVED','CLOSED')) pendingTickets,
-       (SELECT COUNT_BIG(*) FROM dbo.campaigns WHERE status='ACTIVE') activeCampaigns,
-       (SELECT COUNT_BIG(*) FROM dbo.events WHERE starts_at>=SYSUTCDATETIME() AND status='PUBLISHED') upcomingEvents`
-  );
-  const x = q.recordset[0];
-  const result = Object.fromEntries(Object.entries(x).map(([k, v]) => [k, typeof v === 'bigint' ? Number(v) : v]));
-  result.ticketsOpen = Number(result.pendingTickets || 0);
-  res.json(result);
+// Portal privado del cliente: catálogo elegible + historial propio + campañas/restaurantes/reservas.
+app.get('/api/my/portal', asyncRoute(async (req, res) => {
+  if (req.user.role !== 'CLIENT' || !req.user.client_id) return res.status(403).json({ error: 'Solo disponible para cuentas de cliente' });
+  const cr = await db.query('SELECT id,vip_tier,vip_score,first_name,last_name,email,phone FROM dbo.clients WHERE id=@id', { id: req.user.client_id });
+  if (!cr.recordset.length) return res.status(404).json({ error: 'Ficha de cliente no encontrada' });
+  const client = cr.recordset[0];
+  await refreshCampaignStatuses();
+  await assignEligibleBenefits(client.id, client.vip_tier);
+  const [benefits, campaigns, restaurants, reservations, tickets] = await Promise.all([
+    db.query(`SELECT b.id,b.name,b.description,b.code,b.tier,b.valid_from,b.valid_until,b.campaign_id,
+                     ba.status AS assignment_status,ba.assigned_at,ba.redeemed_at,
+                     CASE WHEN ba.id IS NULL THEN 0 ELSE 1 END AS assigned
+              FROM benefits b LEFT JOIN benefit_assignments ba ON ba.benefit_id=b.id AND ba.client_id=@cid
+              WHERE b.status='AVAILABLE'
+                AND (b.tier IS NULL OR b.tier='' OR b.tier=@tier)
+                AND (b.valid_from IS NULL OR date(b.valid_from)<=date('now'))
+                AND (b.valid_until IS NULL OR date(b.valid_until)>=date('now'))
+                AND (b.campaign_id IS NULL OR EXISTS (SELECT 1 FROM campaigns c WHERE c.id=b.campaign_id AND c.status='ACTIVE' AND (c.target_tier IS NULL OR c.target_tier='' OR c.target_tier=@tier) AND (c.starts_at IS NULL OR datetime(c.starts_at)<=datetime('now')) AND (c.ends_at IS NULL OR datetime(c.ends_at)>=datetime('now'))))
+                AND (b.max_redemptions IS NULL OR b.redeemed_count<b.max_redemptions)
+              ORDER BY CASE WHEN ba.status='AVAILABLE' THEN 0 ELSE 1 END,b.name`, { cid: client.id, tier: client.vip_tier }),
+    db.query(`SELECT c.id,c.name,c.description,c.target_tier,c.starts_at,c.ends_at,c.channel,
+                     COUNT(b.id) AS benefits_count
+              FROM campaigns c LEFT JOIN benefits b ON b.campaign_id=c.id AND b.status='AVAILABLE'
+                AND (b.tier IS NULL OR b.tier='' OR b.tier=@tier)
+              WHERE c.status='ACTIVE' AND (c.target_tier IS NULL OR c.target_tier='' OR c.target_tier=@tier)
+                AND (c.starts_at IS NULL OR datetime(c.starts_at)<=datetime('now'))
+                AND (c.ends_at IS NULL OR datetime(c.ends_at)>=datetime('now'))
+              GROUP BY c.id ORDER BY c.starts_at`, { tier: client.vip_tier }),
+    db.query(`SELECT id,code,name,description,location,capacity FROM restaurants WHERE active=1 ORDER BY name`),
+    db.query(`SELECT r.id,r.restaurant_id,r.guest_name,r.party_size,r.starts_at,r.ends_at,r.status,r.notes,rs.name AS restaurant_name,rs.location
+              FROM reservations r JOIN restaurants rs ON rs.id=r.restaurant_id
+              WHERE r.client_id=@cid ORDER BY r.starts_at DESC LIMIT 20`, { cid: client.id }),
+    db.query(`SELECT id,ticket_no,subject,status,priority,created_at FROM tickets WHERE client_id=@cid ORDER BY created_at DESC LIMIT 10`, { cid: client.id })
+  ]);
+  const history = await db.query(`SELECT b.name,b.code,ba.status,ba.assigned_at,ba.redeemed_at,b.tier
+                                  FROM benefit_assignments ba JOIN benefits b ON b.id=ba.benefit_id
+                                  WHERE ba.client_id=@cid AND ba.status IN ('REDEEMED','REVOKED')
+                                  ORDER BY COALESCE(ba.redeemed_at,ba.assigned_at) DESC LIMIT 20`, { cid: client.id });
+  res.json({ client, benefits: benefits.recordset, campaigns: campaigns.recordset, restaurants: restaurants.recordset,
+    reservations: reservations.recordset, tickets: tickets.recordset, benefitHistory: history.recordset });
 }));
 
+app.post('/api/my/reservations', asyncRoute(async (req, res) => {
+  if (req.user.role !== 'CLIENT' || !req.user.client_id) return res.status(403).json({ error: 'Solo disponible para cuentas de cliente' });
+  const d = req.body || {};
+  const restaurantId = String(d.restaurantId || '');
+  const start = new Date(d.startsAt); const end = new Date(d.endsAt); const party = Number(d.partySize);
+  if (!restaurantId || !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || end <= start || start <= new Date() || !Number.isInteger(party) || party < 1 || party > 20) {
+    return res.status(400).json({ error: 'Verifica restaurante, fecha futura, horario y cantidad de personas (1 a 20)' });
+  }
+  const rr = await db.query('SELECT id,name,capacity FROM restaurants WHERE id=@id AND active=1', { id: restaurantId });
+  if (!rr.recordset.length) return res.status(404).json({ error: 'Restaurante no disponible' });
+  if (Number(rr.recordset[0].capacity || 0) > 0 && party > Number(rr.recordset[0].capacity)) return res.status(409).json({ error: 'La cantidad supera la capacidad registrada del restaurante' });
+  const tx = new sql.Transaction(await db.getPool());
+  await tx.begin(sql.ISOLATION_LEVEL.SERIALIZABLE);
+  let rid;
+  try {
+    const clash = await db.query(`SELECT COUNT(*) AS n FROM reservations WHERE restaurant_id=@rid AND status NOT IN ('CANCELLED','REJECTED') AND starts_at<@end AND ends_at>@start`, { rid: restaurantId, start: start.toISOString(), end: end.toISOString() });
+    if (Number(clash.recordset[0]?.n || 0) > 0) {
+      await tx.rollback();
+      return res.status(409).json({ error: 'El restaurante ya tiene una reserva en ese intervalo. Elige otro horario.' });
+    }
+    const pr = await db.query('SELECT first_name,last_name,email,phone FROM clients WHERE id=@id', { id: req.user.client_id });
+    const c = pr.recordset[0] || {};
+    rid = id('RSV', 'reservations');
+    await db.query(`INSERT INTO reservations(id,restaurant_id,client_id,guest_name,guest_email,guest_phone,party_size,starts_at,ends_at,status,notes,source,created_at,updated_at)
+      VALUES(@id,@rid,@cid,@name,@email,@phone,@party,@start,@end,'PENDING',@notes,'CLIENT_PORTAL',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)`,
+      { id: rid, rid: restaurantId, cid: req.user.client_id, name: `${c.first_name || ''} ${c.last_name || ''}`.trim(), email: c.email || null, phone: c.phone || null, party, start: start.toISOString(), end: end.toISOString(), notes: String(d.notes || '').slice(0,500) || null });
+    await tx.commit();
+  } catch (error) {
+    await tx.rollback();
+    throw error;
+  }
+  await audit(req.user.id, 'CLIENT_RESERVATION_CREATED', 'reservations', rid);
+  res.status(201).json({ id: rid, status: 'PENDING', message: 'Solicitud de reserva enviada. Espera la confirmación del restaurante.' });
+}));
+
+app.get('/api/analytics/summary', roles('ADMIN', 'EMPLOYEE', 'MARKETING'), asyncRoute(async (req, res) => {
+  const role = req.user.role;
+  const count = async (sqlText) => {
+    const r = await db.query(sqlText);
+    return Number(r.recordset[0]?.total || 0);
+  };
+  const rows = async (sqlText, params={}) => (await db.query(sqlText, params)).recordset;
+  const base = { role, generatedAt: new Date().toISOString() };
+
+  if (role === 'MARKETING') {
+    const [campaigns, tierRows, benefits, events, audience, benefitUsage] = await Promise.all([
+      rows(`SELECT c.id,c.name,c.description,c.status,c.target_tier,c.starts_at,c.ends_at,
+        (SELECT COUNT(*) FROM benefits b WHERE b.campaign_id=c.id) benefits_count,
+        (SELECT COUNT(*) FROM benefit_assignments ba JOIN benefits b ON b.id=ba.benefit_id WHERE b.campaign_id=c.id) assigned_count,
+        (SELECT COUNT(*) FROM benefit_assignments ba JOIN benefits b ON b.id=ba.benefit_id WHERE b.campaign_id=c.id AND ba.status='REDEEMED') redeemed_count
+        FROM campaigns c ORDER BY CASE c.status WHEN 'ACTIVE' THEN 0 WHEN 'SCHEDULED' THEN 1 ELSE 2 END,c.ends_at LIMIT 8`),
+      rows('SELECT vip_tier AS tier,COUNT(*) AS total FROM clients GROUP BY vip_tier ORDER BY vip_tier'),
+      rows(`SELECT b.id,b.name,b.tier,b.status,b.valid_from,b.valid_until,b.redeemed_count,b.max_redemptions,
+        (SELECT COUNT(*) FROM benefit_assignments ba WHERE ba.benefit_id=b.id) assigned_count
+        FROM benefits b ORDER BY b.valid_until LIMIT 8`),
+      rows(`SELECT e.id,e.name,e.venue,e.starts_at,e.ends_at,e.capacity,e.status,
+        (SELECT COUNT(*) FROM event_registrations er WHERE er.event_id=e.id AND er.status='REGISTERED') registration_count
+        FROM events e WHERE e.starts_at>=CURRENT_TIMESTAMP ORDER BY e.starts_at LIMIT 5`),
+      rows('SELECT COUNT(*) AS total FROM clients WHERE consent_marketing=1'),
+      rows("SELECT ba.status,COUNT(*) AS total FROM benefit_assignments ba JOIN benefits b ON b.id=ba.benefit_id WHERE b.campaign_id IS NOT NULL GROUP BY ba.status")
+    ]);
+    const [activeCampaigns, scheduledCampaigns, finishedCampaigns, clientsReached, totalBenefits] = await Promise.all([
+      count("SELECT COUNT(*) total FROM campaigns WHERE status='ACTIVE'"),
+      count("SELECT COUNT(*) total FROM campaigns WHERE status='SCHEDULED'"),
+      count("SELECT COUNT(*) total FROM campaigns WHERE status='FINISHED'"),
+      count("SELECT COUNT(DISTINCT ba.client_id) total FROM benefit_assignments ba JOIN benefits b ON b.id=ba.benefit_id WHERE b.campaign_id IS NOT NULL"),
+      count("SELECT COUNT(*) total FROM benefits WHERE status='AVAILABLE'")
+    ]);
+    return res.json({...base, metrics:{activeCampaigns,scheduledCampaigns,finishedCampaigns,clientsReached,eligibleClients:audience[0]?.total||0,totalBenefits},
+      campaigns,tiers:tierRows,benefits,events,benefitUsage});
+  }
+
+  if (role === 'EMPLOYEE') {
+    const [reservations, restaurants, events, tickets, campaignRows, benefitRows] = await Promise.all([
+      rows(`SELECT r.id,r.guest_name,r.party_size,r.starts_at,r.ends_at,r.status,r.notes,
+        rt.name AS restaurant_name,c.vip_tier
+        FROM reservations r LEFT JOIN restaurants rt ON rt.id=r.restaurant_id
+        LEFT JOIN clients c ON c.id=r.client_id
+        WHERE r.starts_at>=date('now') ORDER BY r.starts_at LIMIT 12`),
+      rows('SELECT id,name,location,capacity,active FROM restaurants WHERE active=1 ORDER BY name'),
+      rows(`SELECT e.id,e.name,e.venue,e.starts_at,e.capacity,e.status,
+        (SELECT COUNT(*) FROM event_registrations er WHERE er.event_id=e.id AND er.status='REGISTERED') registration_count
+        FROM events e WHERE e.starts_at>=CURRENT_TIMESTAMP AND e.status='PUBLISHED' ORDER BY e.starts_at LIMIT 5`),
+      rows("SELECT id,ticket_no,subject,priority,status,created_at FROM tickets WHERE status NOT IN ('RESOLVED','CLOSED') ORDER BY CASE priority WHEN 'URGENT' THEN 0 WHEN 'HIGH' THEN 1 ELSE 2 END,created_at DESC LIMIT 8"),
+      rows("SELECT id,name,status,target_tier,starts_at,ends_at FROM campaigns WHERE status='ACTIVE' ORDER BY ends_at LIMIT 5"),
+      rows("SELECT id,name,tier,valid_from,valid_until FROM benefits WHERE status='AVAILABLE' AND (valid_until IS NULL OR valid_until>=date('now')) ORDER BY valid_until LIMIT 6")
+    ]);
+    const [todayReservations,pendingReservations,confirmedReservations,upcomingReservations,activeRestaurants,pendingTickets] = await Promise.all([
+      count("SELECT COUNT(*) total FROM reservations WHERE date(starts_at)=date('now')"),
+      count("SELECT COUNT(*) total FROM reservations WHERE status='PENDING'"),
+      count("SELECT COUNT(*) total FROM reservations WHERE status='CONFIRMED'"),
+      count("SELECT COUNT(*) total FROM reservations WHERE starts_at>=CURRENT_TIMESTAMP"),
+      count("SELECT COUNT(*) total FROM restaurants WHERE active=1"),
+      count("SELECT COUNT(*) total FROM tickets WHERE status NOT IN ('RESOLVED','CLOSED')")
+    ]);
+    return res.json({...base,metrics:{todayReservations,pendingReservations,confirmedReservations,upcomingReservations,activeRestaurants,pendingTickets},
+      reservations,restaurants,events,tickets,campaigns:campaignRows,benefits:benefitRows});
+  }
+
+  const [tierRows, salesRows, ticketRows, campaigns, benefits, reservations, restaurants, events, tickets, recentClients, recentSales, activity] = await Promise.all([
+    rows('SELECT vip_tier AS tier,COUNT(*) AS total FROM clients GROUP BY vip_tier ORDER BY vip_tier'),
+    rows(`SELECT strftime('%Y-%m',sold_at) AS month,COALESCE(SUM(amount),0) AS total
+      FROM sales WHERE status='PAID' AND sold_at>=date('now','-5 months')
+      GROUP BY strftime('%Y-%m',sold_at) ORDER BY month`),
+    rows('SELECT status,COUNT(*) AS total FROM tickets GROUP BY status ORDER BY status'),
+    rows(`SELECT c.id,c.name,c.status,c.target_tier,c.starts_at,c.ends_at,
+      (SELECT COUNT(*) FROM benefits b WHERE b.campaign_id=c.id) benefits_count
+      FROM campaigns c ORDER BY CASE c.status WHEN 'ACTIVE' THEN 0 WHEN 'SCHEDULED' THEN 1 ELSE 2 END,c.ends_at LIMIT 6`),
+    rows(`SELECT b.id,b.name,b.tier,b.status,b.valid_until,b.redeemed_count,b.max_redemptions,
+      (SELECT COUNT(*) FROM benefit_assignments ba WHERE ba.benefit_id=b.id) assigned_count
+      FROM benefits b ORDER BY b.valid_until LIMIT 6`),
+    rows(`SELECT r.id,r.guest_name,r.party_size,r.starts_at,r.status,rt.name AS restaurant_name,c.vip_tier
+      FROM reservations r LEFT JOIN restaurants rt ON rt.id=r.restaurant_id LEFT JOIN clients c ON c.id=r.client_id
+      ORDER BY r.starts_at DESC LIMIT 8`),
+    rows('SELECT id,name,location,capacity,active FROM restaurants ORDER BY name LIMIT 8'),
+    rows(`SELECT e.id,e.name,e.venue,e.starts_at,e.ends_at,e.capacity,e.status,
+      (SELECT COUNT(*) FROM event_registrations er WHERE er.event_id=e.id AND er.status='REGISTERED') registration_count
+      FROM events e ORDER BY e.starts_at LIMIT 6`),
+    rows("SELECT id,ticket_no,subject,priority,status,created_at FROM tickets WHERE status NOT IN ('RESOLVED','CLOSED') ORDER BY CASE priority WHEN 'URGENT' THEN 0 WHEN 'HIGH' THEN 1 ELSE 2 END,created_at DESC LIMIT 8"),
+    rows('SELECT id,first_name,last_name,email,vip_tier,created_at FROM clients ORDER BY created_at DESC LIMIT 6'),
+    rows('SELECT id,external_id,amount,currency,status,sold_at FROM sales ORDER BY sold_at DESC LIMIT 6'),
+    rows(`SELECT a.action,a.resource,a.resource_id,a.created_at,u.name AS actor_name
+      FROM audit_events a LEFT JOIN users u ON u.id=a.actor_id ORDER BY a.created_at DESC LIMIT 8`)
+  ]);
+  const [clients,silver,gold,platinum,users,employees,activeCampaigns,scheduledCampaigns,activeBenefits,availableBenefits,
+    pendingReservations,confirmedReservations,activeRestaurants,openTickets,salesCount,revenue,revenuePeriod,todayReservations] = await Promise.all([
+    count('SELECT COUNT(*) total FROM clients'),
+    count("SELECT COUNT(*) total FROM clients WHERE vip_tier='SILVER'"),
+    count("SELECT COUNT(*) total FROM clients WHERE vip_tier='GOLD'"),
+    count("SELECT COUNT(*) total FROM clients WHERE vip_tier='PLATINUM'"),
+    count("SELECT COUNT(*) total FROM users WHERE is_active=1"),
+    count("SELECT COUNT(*) total FROM users WHERE is_active=1 AND role IN ('EMPLOYEE','MARKETING')"),
+    count("SELECT COUNT(*) total FROM campaigns WHERE status='ACTIVE'"),
+    count("SELECT COUNT(*) total FROM campaigns WHERE status='SCHEDULED'"),
+    count("SELECT COUNT(*) total FROM benefits WHERE status='AVAILABLE'"),
+    count("SELECT COUNT(*) total FROM benefits WHERE status='AVAILABLE' AND (valid_until IS NULL OR valid_until>=date('now'))"),
+    count("SELECT COUNT(*) total FROM reservations WHERE status='PENDING'"),
+    count("SELECT COUNT(*) total FROM reservations WHERE status='CONFIRMED'"),
+    count('SELECT COUNT(*) total FROM restaurants WHERE active=1'),
+    count("SELECT COUNT(*) total FROM tickets WHERE status NOT IN ('RESOLVED','CLOSED')"),
+    count('SELECT COUNT(*) total FROM sales'),
+    count("SELECT COALESCE(SUM(amount),0) total FROM sales WHERE status='PAID'"),
+    count("SELECT COALESCE(SUM(amount),0) total FROM sales WHERE status='PAID' AND strftime('%Y-%m',sold_at)=strftime('%Y-%m','now')"),
+    count("SELECT COUNT(*) total FROM reservations WHERE date(starts_at)=date('now')")
+  ]);
+  const monthlyClients = await rows(`SELECT strftime('%Y-%m',created_at) AS month,COUNT(*) AS total
+    FROM clients WHERE created_at>=date('now','-5 months') GROUP BY strftime('%Y-%m',created_at) ORDER BY month`);
+  res.json({...base,metrics:{clients,silver,gold,platinum,users,employees,activeCampaigns,scheduledCampaigns,activeBenefits,availableBenefits,
+    pendingReservations,confirmedReservations,activeRestaurants,openTickets,salesCount,revenue,revenuePeriod,todayReservations},
+    charts:{tiers:tierRows,monthlySales:salesRows,tickets:ticketRows,monthlyClients},
+    campaigns,benefits,reservations,restaurants,events,tickets,recentClients,recentSales,activity});
+}));
 app.get('/api/audit', roles('ADMIN'), asyncRoute(async (req, res) => {
   const r = await db.query('SELECT TOP (500) * FROM dbo.audit_events ORDER BY created_at DESC');
   res.json(r.recordset);
@@ -1312,7 +1553,7 @@ app.post('/api/integrations/:iid/sync', roles('ADMIN'), asyncRoute(async (req, r
   });
 }));
 
-app.post('/api/integrations/pos/sales', asyncRoute(async (req, res) => {
+app.post('/api/integrations/pos/sales', rateLimit({ windowMs: 60000, max: 120 }), asyncRoute(async (req, res) => {
   if (!process.env.INTEGRATION_WEBHOOK_SECRET || req.headers['x-integration-secret'] !== process.env.INTEGRATION_WEBHOOK_SECRET) {
     return res.status(401).json({ error: 'Credencial de integración inválida' });
   }
@@ -1434,6 +1675,10 @@ app.post('/api/integrations/pos/sales', asyncRoute(async (req, res) => {
     }
 
     await tx.commit();
+    if (d.clientId && status === 'PAID') {
+      const current = await db.query('SELECT vip_tier FROM dbo.clients WHERE id=@id', { id: d.clientId });
+      if (current.recordset[0]) await assignEligibleBenefits(d.clientId, current.recordset[0].vip_tier);
+    }
     res.status(201).json({ id: sid, pointsAwarded });
   } catch (e) {
     await tx.rollback();
@@ -1473,13 +1718,29 @@ app.post('/api/benefits/:bid/assign', roles('ADMIN', 'MARKETING'), asyncRoute(as
   const { clientId } = req.body || {};
   if (!clientId) return res.status(400).json({ error: 'Selecciona un cliente' });
 
+  const [client, benefit] = await Promise.all([
+    db.query('SELECT vip_tier FROM dbo.clients WHERE id=@id', { id: clientId }),
+    db.query(`SELECT b.id,b.tier,b.status,b.valid_from,b.valid_until,b.max_redemptions,b.redeemed_count,b.campaign_id,c.status AS campaign_status,c.target_tier,c.starts_at AS campaign_starts_at,c.ends_at AS campaign_ends_at FROM dbo.benefits b LEFT JOIN campaigns c ON c.id=b.campaign_id WHERE b.id=@id`, { id: req.params.bid })
+  ]);
+  if (!client.recordset.length) return res.status(404).json({ error: 'Cliente no encontrado' });
+  if (!benefit.recordset.length) return res.status(404).json({ error: 'Beneficio no encontrado' });
+  const b = benefit.recordset[0];
+  if (b.status !== 'AVAILABLE' || (b.tier && b.tier !== client.recordset[0].vip_tier) || (b.campaign_id && (b.campaign_status !== 'ACTIVE' || (b.target_tier && b.target_tier !== client.recordset[0].vip_tier) || (b.campaign_starts_at && new Date(b.campaign_starts_at) > new Date()) || (b.campaign_ends_at && new Date(b.campaign_ends_at) < new Date())))) {
+    return res.status(409).json({ error: 'El beneficio no está activo o no corresponde al nivel VIP del cliente' });
+  }
+  if (b.valid_from && new Date(b.valid_from) > new Date() || b.valid_until && new Date(b.valid_until) < new Date()) {
+    return res.status(409).json({ error: 'El beneficio está fuera de su periodo de vigencia' });
+  }
+  if (b.max_redemptions != null && Number(b.redeemed_count) >= Number(b.max_redemptions)) {
+    return res.status(409).json({ error: 'El beneficio alcanzó el máximo de canjes' });
+  }
   const aid = id('ASG', 'benefit_assignments');
   await db.query(
-    "INSERT dbo.benefit_assignments(id,client_id,benefit_id,assigned_at,status) VALUES(@id,@cid,@bid,SYSUTCDATETIME(),'AVAILABLE')",
+    "INSERT OR IGNORE INTO dbo.benefit_assignments(id,client_id,benefit_id,assigned_at,status) VALUES(@id,@cid,@bid,SYSUTCDATETIME(),'AVAILABLE')",
     { id: aid, cid: clientId, bid: req.params.bid }
   );
   await audit(req.user.id, 'BENEFIT_ASSIGNED', 'benefits', req.params.bid);
-  res.status(201).json({ id: aid });
+  res.status(201).json({ id: aid, tier: client.recordset[0].vip_tier });
 }));
 
 app.post('/api/benefits/:bid/redeem', roles('ADMIN', 'EMPLOYEE', 'CLIENT'), asyncRoute(async (req, res) => {
@@ -1558,11 +1819,17 @@ app.post('/api/campaigns/:cid/assign-benefits', roles('ADMIN', 'MARKETING'), asy
 
     q = new sql.Request(tx);
     q.input('tier', sql.NVarChar(30), req.body.tier || null);
-    const c = await q.query('SELECT id FROM dbo.clients WHERE consent_marketing=1 AND (@tier IS NULL OR vip_tier=@tier)');
+    q.input('campaignTier', sql.NVarChar(30), (await db.query('SELECT target_tier FROM dbo.campaigns WHERE id=@id', { id: req.params.cid })).recordset[0]?.target_tier || null);
+    const c = await q.query(`SELECT id,vip_tier FROM dbo.clients WHERE consent_marketing=1
+      AND (@tier IS NULL OR vip_tier=@tier) AND (@campaignTier IS NULL OR vip_tier=@campaignTier)`);
 
     let count = 0;
     for (const ben of b.recordset) {
       for (const cl of c.recordset) {
+        const detail = await db.query('SELECT tier,status,valid_from,valid_until FROM dbo.benefits WHERE id=@id', { id: ben.id });
+        const benefit = detail.recordset[0];
+        if (!benefit || benefit.status !== 'AVAILABLE' || (benefit.tier && benefit.tier !== cl.vip_tier)) continue;
+        if (benefit.valid_from && new Date(benefit.valid_from) > new Date() || benefit.valid_until && new Date(benefit.valid_until) < new Date()) continue;
         const ins = new sql.Request(tx);
         ins.input('id', sql.Char(36), id('ASG', 'benefit_assignments'))
           .input('cid', sql.Char(36), cl.id)
@@ -1650,8 +1917,16 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'Error interno del servidor' });
 });
 
-const server = app.listen(PORT, process.env.HOST || '127.0.0.1', () => {
+const server = app.listen(PORT, process.env.HOST || '0.0.0.0', () => {
   console.log(`CRM Atlantic City: http://localhost:${PORT}`);
+  // Reconciliación segura al arrancar: revoca beneficios disponibles que no coinciden
+  // con el nivel actual y asigna los beneficios activos elegibles sin duplicarlos.
+  (async () => {
+    await refreshCampaignStatuses();
+    const clients = await db.query('SELECT id,vip_tier FROM dbo.clients');
+    for (const client of clients.recordset) await assignEligibleBenefits(client.id, client.vip_tier || null);
+    console.log(`Fidelización sincronizada para ${clients.recordset.length} clientes.`);
+  })().catch((error) => console.error('No se pudo sincronizar fidelización:', error.message));
 });
 
 async function shutdown() {

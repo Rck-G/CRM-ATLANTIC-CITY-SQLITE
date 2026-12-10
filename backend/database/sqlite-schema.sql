@@ -1,4 +1,3 @@
--- SQLite schema for CRM Atlantic City. Generated from the SQL Server schema; dbo schema prefix removed.
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS users (
 

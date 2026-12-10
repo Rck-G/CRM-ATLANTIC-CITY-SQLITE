@@ -1,18 +1,20 @@
 # CRM Atlantic City
 
+**Versión 2.0.0 — Temas visuales unificados y centros de operaciones multirol.**
+
 **Sistema de gestión de relaciones con clientes, fidelización y experiencias.**
 
 CRM Atlantic City centraliza la administración de clientes, usuarios, campañas, beneficios, puntos de fidelización, reservas, eventos, ventas, tickets e integraciones en una aplicación web.
 
 ## Contenido del proyecto
 
-| Componente | Ubicación | Responsabilidad |
-|---|---|---|
-| Interfaz web | `frontend/` | Pantallas, estilos y comportamiento del usuario |
-| API y lógica de negocio | `backend/src/` | Autenticación, permisos, validaciones y servicios |
-| Persistencia | `backend/database/` y `database/` | Esquema y archivo local de datos |
-| Automatización | `backend/scripts/` | Configuración, datos de demostración y pruebas |
-| Documentación | `docs/` | Instalación, operación, arquitectura y referencia técnica |
+| Componente              | Ubicación                                              | Responsabilidad                                                    |
+| ----------------------- | ------------------------------------------------------ | ------------------------------------------------------------------ |
+| Interfaz web            | `frontend/`                                            | Pantallas, estilos y comportamiento del usuario                    |
+| API y lógica de negocio | `backend/src/`                                         | Autenticación, permisos, validaciones y servicios                  |
+| Persistencia            | `backend/database/` y `database/`                      | Esquema y archivo local de datos                                   |
+| Automatización          | `backend/scripts/`                                     | Configuración, datos de demostración y pruebas                     |
+| Documentación           | `docs/`                                                | Instalación, operación, arquitectura y referencia técnica          |
 | Material complementario | `legacy/documentacion-original/` y `legacy/sqlserver/` | Material de consulta que no se necesita para iniciar la aplicación |
 
 ## Requisitos
@@ -66,6 +68,9 @@ La respuesta satisfactoria informa `ok: true` y `engine: SQLite`.
 - Registro de auditoría.
 - Recepción de ventas e integración POS mediante clave de integración.
 - Paneles e indicadores operativos.
+- Portal de cliente con catálogo VIP, campañas elegibles, restaurantes y reservas propias.
+- Solicitud de reservas desde la cuenta del cliente con validación de horario y capacidad.
+- Activación y finalización automática de campañas según sus fechas de vigencia.
 
 ## Roles de acceso
 
@@ -80,11 +85,11 @@ El backend valida la sesión y los permisos; ocultar una opción en la interfaz 
 
 Los umbrales iniciales configurados son:
 
-| Nivel | Puntos mínimos |
-|---|---:|
-| Silver | 0 |
-| Gold | 500 |
-| Platinum | 1.500 |
+| Nivel    | Puntos mínimos |
+| -------- | -------------: |
+| Silver   |              0 |
+| Gold     |            500 |
+| Platinum |          1.500 |
 
 Las reglas y los umbrales se administran desde el módulo correspondiente, según los permisos disponibles.
 
@@ -98,6 +103,7 @@ Las reglas y los umbrales se administran desde el módulo correspondiente, segú
 - `docs/CONFIGURACION_Y_CICLO_DE_VIDA.md`: configuración, inicio, cierre y despliegue.
 - `docs/OPERACION_Y_MANTENIMIENTO.md`: respaldos, seguridad y solución de problemas.
 - `docs/INVENTARIO_ARCHIVOS.md`: descripción de los archivos del proyecto.
+- `docs/PORTAL_CLIENTE.md`: portal de cliente, reglas VIP, campañas y reservas.
 
 También se incluyen `Documentacion_CRM_Atlantic_City_SQLITE.docx` y `Presentacion_CRM_Atlantic_City_SQLITE.pptx` en la carpeta raíz.
 
@@ -145,9 +151,35 @@ Consulte `docs/PRUEBAS.md` para la matriz de comprobaciones funcionales y los cr
 
 Para instalar, operar o mantener el sistema, siga el orden de la documentación de `docs/`. Antes de actualizar el proyecto, conserve una copia de seguridad de la base de datos y de `backend/.env`.
 
-
 ## Auditoría técnica
 
 Consulte `docs/REVISION_TECNICA_Y_MEJORAS.md` para el resumen de hallazgos, correcciones aplicadas, pruebas realizadas y recomendaciones para el despliegue en producción.
 
 > La distribución está limpia y no incorpora datos locales ni secretos. Si necesitas conservar los registros del ZIP revisado, usa la copia de base de datos entregada por separado y sigue las precauciones indicadas en `docs/REVISION_TECNICA_Y_MEJORAS.md`.
+
+## Despliegue en Railway
+
+Consulte `docs/DESPLIEGUE_RAILWAY.md` y `RAILWAY_VARIABLES.example.txt`. Para producción es obligatorio montar un volumen persistente en `/data` y configurar secretos propios. El respaldo SQLite incluido debe transferirse de forma privada; no subirlo a GitHub.
+
+## Versión 2.2.0
+
+Esta versión incorpora asignación automática de beneficios por nivel VIP, conciliación segura de asignaciones al iniciar, estadísticas de clientes/ventas/tickets en el dashboard y pruebas de elegibilidad. Al iniciar con una base de datos existente, los beneficios disponibles que no coincidan con el nivel del cliente se marcan como `REVOKED` sin borrar los canjes ni el historial.
+
+- `docs/CORRECCION_MODULOS_2.3.2.md`: corrección de configuración de módulos administrativos.
+
+## Actualización 2.4.0
+
+Consulte `docs/ACTUALIZACION_2.4.0.md` para el alcance ejecutado, las pruebas verificadas y los pendientes antes de producción.
+
+## Actualización 2.0.0
+
+Esta versión amplía los dashboards de `ADMIN`, `MARKETING` y `EMPLOYEE` mediante el endpoint autenticado `/api/analytics/summary`. Los indicadores se calculan con consultas sobre las tablas existentes; no se agregan datos de demostración ni se ejecutan seeds durante la actualización.
+
+- **ADMIN:** resumen global de clientes y niveles VIP, usuarios, campañas, beneficios, reservas, restaurantes, tickets y ventas; actividad reciente y gráficos por período.
+- **MARKETING:** campañas, segmentación VIP, clientes con consentimiento, beneficios asignados/canjeados y próximos eventos. No recibe métricas financieras.
+- **EMPLOYEE:** agenda de reservas, restaurantes activos, tickets pendientes, campañas, beneficios y eventos. No recibe importes ni agregados financieros.
+- **CLIENT:** conserva el portal y dashboard de actividad propia existente.
+- **Temas:** reglas finales centralizadas para superficies, textos, formularios, selectores, tablas, modales, notificaciones, estados y navegación lateral en modo claro y oscuro.
+- **Roles:** se mantienen los cuatro roles realmente presentes en el esquema (`ADMIN`, `MARKETING`, `EMPLOYEE`, `CLIENT`). No se inventan roles de Gerencia o Atención al Cliente porque no existen en la base incluida.
+
+Consulta `docs/ACTUALIZACION_2.0.0.md` para los cambios, comprobaciones y limitaciones de esta entrega.

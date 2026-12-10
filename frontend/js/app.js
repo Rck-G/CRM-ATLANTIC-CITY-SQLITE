@@ -145,7 +145,7 @@ function enterApp() {
   $('user-name').textContent = state.user.name;
   $('user-role').textContent = ({
     ADMIN: 'Administrador',
-    EMPLOYEE: 'Gerencia / Operaciones',
+    EMPLOYEE: 'Operaciones',
     MARKETING: 'Marketing',
     CLIENT: 'Cliente',
   })[state.user.role] || titleCase(state.user.role);
@@ -168,6 +168,10 @@ function logout() {
 
 const navItems = [
   ['dashboard', '▦', 'Resumen', ['ADMIN', 'MARKETING', 'EMPLOYEE', 'CLIENT']],
+  ['client-benefits', '✧', 'Mis beneficios', ['CLIENT']],
+  ['client-campaigns', '◈', 'Mis campañas', ['CLIENT']],
+  ['client-restaurants', '⌂', 'Restaurantes', ['CLIENT']],
+  ['client-reservations', '▣', 'Mis reservas', ['CLIENT']],
   ['clients', '♙', 'Clientes', ['ADMIN', 'MARKETING', 'EMPLOYEE']],
   ['campaigns', '◈', 'Campañas', ['ADMIN', 'MARKETING', 'EMPLOYEE']],
   ['benefits', '✧', 'Beneficios', ['ADMIN', 'MARKETING', 'EMPLOYEE']],
@@ -200,6 +204,10 @@ function buildNav() {
 const headings = {
   profile: 'Mi perfil',
   dashboard: 'Resumen general',
+  'client-benefits': 'Mis beneficios',
+  'client-campaigns': 'Mis campañas',
+  'client-restaurants': 'Restaurantes',
+  'client-reservations': 'Mis reservas',
   clients: 'Gestión de clientes',
   campaigns: 'Marketing y campañas',
   benefits: 'Beneficios y fidelización',
@@ -225,6 +233,7 @@ async function navigate(page) {
     if (page === 'profile') await renderProfile();
     else if (page === 'dashboard') await renderDashboard();
     else if (page === 'loyalty') await renderLoyalty();
+    else if (page.startsWith('client-') && state.user.role === 'CLIENT') await renderClientSection(page);
     else await renderModule(page);
   } catch (e) {
     $('content').innerHTML = `<div class="notice">${esc(e.message)}</div>`;
@@ -254,6 +263,82 @@ function stat(label, value, icon, note) {
       <div class="stat-note">${note || 'Información del sistema'}</div>
     </div>
   `;
+}
+
+async function renderProfile() {
+  const profile = await api('/profile');
+  const isClient = state.user.role === 'CLIENT';
+  const displayName = isClient
+    ? `${profile.firstName || ''} ${profile.lastName || ''}`.trim()
+    : (profile.name || state.user.name || '');
+  $('content').innerHTML = `
+    <div class="page-intro">
+      <div>
+        <span class="panel-kicker">CUENTA · SEGURIDAD Y DATOS PERSONALES</span>
+        <h3>Mi perfil</h3>
+        <p>Consulta y actualiza la información asociada a tu cuenta Atlantic City.</p>
+      </div>
+    </div>
+    <section class="panel command-panel wide-panel" style="max-width:900px">
+      <div class="panel-head">
+        <div><h4>Información personal</h4><p class="panel-subtitle">Los cambios se guardarán en tu cuenta.</p></div>
+        <span class="badge blue">${esc(state.user.role)}</span>
+      </div>
+      <form id="profile-form" class="form-grid">
+        ${isClient ? `
+          <label>Nombres<input name="firstName" maxlength="120" required value="${esc(profile.firstName || '')}"></label>
+          <label>Apellidos<input name="lastName" maxlength="120" required value="${esc(profile.lastName || '')}"></label>
+          <label>Documento<input value="${esc(profile.dni || '')}" disabled></label>
+        ` : `
+          <label class="full-field">Nombre completo<input name="name" maxlength="160" required value="${esc(displayName)}"></label>
+        `}
+        <label>Correo electrónico<input name="email" type="email" maxlength="190" required value="${esc(profile.email || state.user.email || '')}"></label>
+        <label>Teléfono<input name="phone" maxlength="60" value="${esc(profile.phone || '')}"></label>
+        ${isClient ? `
+          <label>Fecha de nacimiento<input value="${esc(profile.birthDate ? String(profile.birthDate).slice(0,10) : '')}" disabled></label>
+          <label>Nivel de fidelización<input value="${esc(profile.vipTier || profile.vip_tier || 'No asignado')}" disabled></label>
+        ` : ''}
+        <div class="full-field modal-footer" style="justify-content:flex-end">
+          <button class="btn primary" id="save-profile" type="submit">Guardar cambios</button>
+        </div>
+        <p id="profile-message" class="message full-field" role="status"></p>
+      </form>
+    </section>
+  `;
+  $('profile-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const button = $('save-profile');
+    const message = $('profile-message');
+    const payload = Object.fromEntries(new FormData(form).entries());
+    button.disabled = true;
+    button.textContent = 'Guardando...';
+    message.textContent = '';
+    try {
+      const result = await api('/profile', {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      });
+      if (result.user) {
+        state.user = { ...state.user, ...result.user };
+        sessionStorage.setItem('ac_user', JSON.stringify(state.user));
+        $('user-name').textContent = state.user.name || state.user.email;
+        $('top-avatar').textContent = (state.user.name || 'U').trim().charAt(0).toUpperCase();
+        $('user-avatar').textContent = (state.user.name || 'U').trim().charAt(0).toUpperCase();
+      }
+      message.textContent = result.message || 'Perfil actualizado correctamente.';
+      toast('Perfil actualizado correctamente');
+      await renderProfile();
+    } catch (error) {
+      message.textContent = error.message || 'No se pudo guardar el perfil.';
+    } finally {
+      const current = $('save-profile');
+      if (current) {
+        current.disabled = false;
+        current.textContent = 'Guardar cambios';
+      }
+    }
+  });
 }
 
 async function renderLoyalty() {
@@ -356,275 +441,150 @@ async function renderLoyalty() {
   };
 }
 
-async function renderDashboard() {
-  let d = { clients: 0, vip: 0, campaigns: 0, ticketsOpen: 0, reservations: 0, sales: 0 };
-  let myBenefits = [];
-
-  if (state.user.role !== 'CLIENT') {
-    try {
-      d = await api('/analytics/summary');
-    } catch (e) {
-      console.error('No se pudo cargar el resumen', e);
-    }
+async function renderClientSection(page) {
+  const p = await api('/my/portal');
+  const title = { 'client-benefits':'Beneficios de mi nivel VIP', 'client-campaigns':'Campañas disponibles', 'client-restaurants':'Restaurantes Atlantic City', 'client-reservations':'Mis reservas' }[page];
+  const cards = items => `<div class="benefit-cards">${items.map(x=>`<article class="benefit-card"><div class="benefit-card-top"><span class="badge ${x.assignment_status==='AVAILABLE'||x.status==='ACTIVE'?'green':'blue'}">${esc(x.assignment_status ? titleCase(x.assignment_status) : titleCase(x.status || 'Disponible'))}</span><span class="muted">${esc(x.tier || x.target_tier || '')}</span></div><h4>${esc(x.name)}</h4><p>${esc(x.description || '')}</p>${x.code?`<div class="benefit-code">Código: <strong>${esc(x.code)}</strong></div>`:''}${x.valid_until?`<small>Válido hasta ${esc(String(x.valid_until).slice(0,10))}</small>`:''}</article>`).join('')}</div>`;
+  let body = '';
+  if (page === 'client-benefits') {
+    const eligible = (p.benefits||[]).filter(b=>b.assignment_status==='AVAILABLE'||b.assignment_status==='NOT_ASSIGNED');
+    body = eligible.length ? cards(eligible) : '<div class="empty">No hay beneficios pendientes de uso para tu nivel en este momento. Consulta el historial de beneficios utilizados más abajo.</div>';
+    if ((p.benefitHistory||[]).length) body += `<h4 class="section-subtitle">Historial de beneficios</h4>${cards(p.benefitHistory)}`;
+  } else if (page === 'client-campaigns') {
+    body = p.campaigns.length ? cards(p.campaigns) : '<div class="empty">No hay campañas activas para tu nivel VIP actualmente.</div>';
+  } else if (page === 'client-restaurants') {
+    body = p.restaurants.length ? cards(p.restaurants.map(r=>({...r,tier:r.location,description:r.description || `Capacidad: ${r.capacity || 'Consultar'}`}))) : '<div class="empty">No hay restaurantes publicados.</div>';
+    if (p.restaurants.length) body += `<form id="client-reservation-form" class="form-grid client-booking-form"><h4 class="form-grid-title">Solicitar una reserva</h4><label>Restaurante<select name="restaurantId" required>${p.restaurants.map(r=>`<option value="${esc(r.id)}">${esc(r.name)}</option>`).join('')}</select></label><label>Inicio<input name="startsAt" type="datetime-local" required></label><label>Fin<input name="endsAt" type="datetime-local" required></label><label>Personas<input name="partySize" type="number" min="1" max="20" value="2" required></label><label class="full-field">Notas<input name="notes" maxlength="500"></label><button class="btn primary" type="submit">Solicitar reserva</button></form>`;
   } else {
-    try {
-      myBenefits = await api('/my/benefits');
-    } catch (e) {
-      console.error('No se pudieron cargar los beneficios', e);
-    }
+    body = p.reservations.length ? `<div class="client-feed">${p.reservations.map(r=>`<div class="client-feed-row"><div class="client-avatar">▣</div><div class="client-info"><strong>${esc(r.restaurant_name)}</strong><span>${esc(new Date(r.starts_at).toLocaleString('es-PE'))} · ${Number(r.party_size)} persona(s)</span></div><span class="badge ${r.status==='CONFIRMED'?'green':'blue'}">${esc(titleCase(r.status))}</span></div>`).join('')}</div>` : '<div class="empty">Todavía no tienes reservas.</div>';
   }
-
-  let recent = [];
-  if (state.user.role !== 'CLIENT') {
-    try {
-      recent = await api('/clients?limit=6');
-    } catch {}
-  }
-
-  const isClient = state.user.role === 'CLIENT';
-  const availableBenefitsCount = myBenefits.filter(b => b.assignment_status === 'AVAILABLE').length;
-
-  $('content').innerHTML = `
-    <div class="command-heading">
-      <div>
-        <div class="eyebrow">VISIÓN GENERAL · ${new Date().toLocaleDateString('es-PE', { day: '2-digit', month: 'long', year: 'numeric' })}</div>
-        <h3>Atlantic City Command Center</h3>
-        <p>Información centralizada para gestionar clientes, experiencias y operaciones.</p>
-      </div>
-      <div class="command-chip"><i></i> Sistema operativo</div>
-    </div>
-
-    <div class="stats-grid">
-      ${stat(isClient ? 'Mis solicitudes' : 'Clientes registrados', isClient ? '—' : d.clients, '♙', 'Base de clientes')}
-      ${stat(
-        isClient ? 'Mis beneficios' : 'Clientes VIP',
-        isClient ? availableBenefitsCount : d.vip,
-        '✧',
-        isClient ? 'Beneficios disponibles' : 'Niveles Gold y Platinum'
-      )}
-      ${stat(
-        isClient ? 'Mis tickets' : 'Tickets abiertos',
-        isClient ? '—' : (d.ticketsOpen ?? d.pendingTickets ?? 0),
-        '▤',
-        'Seguimiento de atención'
-      )}
-      ${stat(isClient ? 'Mis reservas' : 'Reservas activas', d.reservations, '▣', 'Pendientes o confirmadas')}
-    </div>
-
-    ${isClient ? `
-      <section class="panel command-panel wide-panel client-benefits-panel">
-        <div class="panel-head">
-          <div>
-            <span class="panel-kicker">PROGRAMA DE FIDELIZACIÓN</span>
-            <h4>Mis beneficios</h4>
-            <p class="panel-subtitle">Consulta las ventajas asignadas a tu cuenta.</p>
-          </div>
-          <span class="live-pill">${availableBenefitsCount} disponibles</span>
-        </div>
-        ${myBenefits.length
-          ? `<div class="benefit-cards">${myBenefits.map(b => `
-              <article class="benefit-card">
-                <div class="benefit-card-top">
-                  <span class="badge ${b.assignment_status === 'AVAILABLE' ? 'green' : 'blue'}">${esc(titleCase(b.assignment_status))}</span>
-                  <span class="muted">${esc(b.tier || 'Todos los niveles')}</span>
-                </div>
-                <h4>${esc(b.name)}</h4>
-                <p>${esc(b.description || 'Beneficio de Atlantic City')}</p>
-                <div class="benefit-code">Código: <strong>${esc(b.code)}</strong></div>
-                ${b.valid_until ? `<small>Válido hasta ${esc(String(b.valid_until).slice(0, 10))}</small>` : ''}
-              </article>
-            `).join('')}</div>`
-          : '<div class="empty">Aún no tienes beneficios asignados. Cuando se te asigne uno, aparecerá aquí.</div>'}
-      </section>
-    ` : ''}
-
-    <div class="dashboard-grid command-grid">
-      <section class="panel command-panel">
-        <div class="panel-head">
-          <div>
-            <span class="panel-kicker">RELACIÓN CON CLIENTES</span>
-            <h4>Clientes recientes</h4>
-          </div>
-          <button class="text-button" data-go="clients">Ver clientes ↗</button>
-        </div>
-        ${recent.length
-          ? `<div class="client-feed">${recent.map(c => `
-              <div class="client-feed-row">
-                <div class="client-avatar">${esc((c.firstName || '?')[0])}${esc((c.lastName || '')[0])}</div>
-                <div class="client-info">
-                  <strong>${esc(c.firstName)} ${esc(c.lastName)}</strong>
-                  <span>${esc(c.email || c.dni || 'Sin correo')}</span>
-                </div>
-                <span class="badge ${c.vipTier === 'PLATINUM' ? 'amber' : c.vipTier === 'GOLD' ? 'blue' : ''}">${esc(c.vipTier || 'STANDARD')}</span>
-              </div>
-            `).join('')}</div>`
-          : '<div class="empty">No hay clientes recientes para mostrar.</div>'}
-      </section>
-
-      <section class="panel command-panel">
-        <div class="panel-head">
-          <div>
-            <span class="panel-kicker">CENTRO DE OPERACIONES</span>
-            <h4>Accesos rápidos</h4>
-          </div>
-          <span class="live-pill">Accesos</span>
-        </div>
-        <div class="action-grid">
-          ${[
-            ['clients', '♙', 'Gestión de clientes', 'Consulta y administra perfiles'],
-            ['tickets', '◉', 'Atención al cliente', 'Da seguimiento a solicitudes'],
-            ['reservations', '▣', 'Reservas', 'Gestiona reservas activas'],
-            ['events', '✦', 'Eventos', 'Administra experiencias'],
-          ]
-            .filter(x => navItems.find(n => n[0] === x[0])[3].includes(state.user.role))
-            .map(x => `
-              <button class="action-tile" data-go="${x[0]}">
-                <span class="action-icon">${x[1]}</span>
-                <span><strong>${x[2]}</strong><small>${x[3]}</small></span>
-                <b>↗</b>
-              </button>
-            `).join('')}
-        </div>
-      </section>
-
-      <section class="panel command-panel wide-panel">
-        <div class="panel-head">
-          <div>
-            <span class="panel-kicker">ATLANTIC CITY CRM</span>
-            <h4>Tu operación, en un solo lugar</h4>
-            <p class="panel-subtitle">Selecciona un módulo para continuar trabajando.</p>
-          </div>
-          <span class="command-orb">✧</span>
-        </div>
-        <div class="module-strip">
-          ${navItems
-            .filter(x => x[0] !== 'dashboard' && x[3].includes(state.user.role))
-            .slice(0, 6)
-            .map(x => `
-              <button class="module-pill" data-go="${x[0]}">
-                <span>${x[1]}</span>${x[2]}<b>→</b>
-              </button>
-            `).join('')}
-        </div>
-      </section>
-    </div>
-  `;
-
-  $('content').querySelectorAll('[data-go]').forEach(b => {
-    b.onclick = () => navigate(b.dataset.go);
-  });
+  $('content').innerHTML = `<div class="page-intro"><div><span class="panel-kicker">MI CUENTA · NIVEL ${esc(p.client.vip_tier || 'SILVER')}</span><h3>${title}</h3><p>Información personalizada de acuerdo con tu nivel y tu cuenta.</p></div></div><section class="panel command-panel wide-panel">${body}</section>`;
+  const form = $('client-reservation-form');
+  if (form) form.addEventListener('submit', async e=>{ e.preventDefault(); const payload=Object.fromEntries(new FormData(form).entries()); payload.partySize=Number(payload.partySize); try { const r=await api('/my/reservations',{method:'POST',body:JSON.stringify(payload)}); toast(r.message); await navigate('client-reservations'); } catch(err){toast(err.message);} });
 }
 
-async function renderProfile() {
-  const p = await api('/profile');
-  const isClient = p.role === 'CLIENT';
-  const roleLabel = ({
-    ADMIN: 'Administrador',
-    EMPLOYEE: 'Gerencia / Operaciones',
-    MARKETING: 'Marketing',
-    CLIENT: 'Cliente',
-  })[p.role] || titleCase(p.role);
-
-  $('content').innerHTML = `
-    ${intro('Mi perfil', 'Consulta y actualiza tus datos personales. Los permisos y el rol de tu cuenta se mantienen protegidos.')}
-    <div class="profile-layout">
-      <section class="panel profile-card">
-        <div class="profile-heading">
-          <div class="profile-large-avatar">${esc((p.name || 'U').trim().charAt(0).toUpperCase())}</div>
-          <div>
-            <h3>${esc(p.name)}</h3>
-            <p>${esc(roleLabel)} · ${esc(p.email)}</p>
-          </div>
-        </div>
-        <form id="profile-form" class="form-stack profile-form">
-          ${isClient
-            ? `<div class="two-col">
-                <label>Nombres<input name="firstName" required maxlength="120" value="${esc(p.firstName || '')}"></label>
-                <label>Apellidos<input name="lastName" required maxlength="120" value="${esc(p.lastName || '')}"></label>
-              </div>`
-            : `<label>Nombre completo<input name="name" required maxlength="160" value="${esc(p.name || '')}"></label>`}
-          <label>Correo electrónico<input name="email" type="email" required maxlength="190" value="${esc(p.email || '')}"></label>
-          <label>Teléfono<input name="phone" type="tel" maxlength="60" value="${esc(p.phone || '')}" placeholder="Ingresa tu número de contacto"></label>
-          ${isClient
-            ? `<label>Documento de identidad
-                <input value="${esc(p.dni || '')}" disabled>
-                <small class="field-note">Para proteger la identificación de tu cuenta, este dato no se modifica desde el perfil.</small>
-              </label>`
-            : ''}
-          <div class="profile-meta">
-            <span>Tipo de cuenta</span><strong>${esc(roleLabel)}</strong>
-            <span>Rol y permisos</span><strong>No editables desde el perfil</strong>
-          </div>
-          <div class="actions">
-            <button class="btn primary" type="submit">Guardar cambios</button>
-          </div>
-        </form>
+async function renderDashboard() {
+  const isClient = state.user.role === 'CLIENT';
+  if (isClient) {
+    const portal = await api('/my/portal');
+    const client = portal.client || {};
+    const available = (portal.benefits || []).filter(b => b.assignment_status === 'AVAILABLE');
+    const redeemable = available.length;
+    const campaigns = portal.campaigns || [];
+    const restaurants = portal.restaurants || [];
+    const reservations = portal.reservations || [];
+    const tickets = portal.tickets || [];
+    const fmtDate = v => v ? new Date(v).toLocaleString('es-PE', { dateStyle: 'medium', timeStyle: 'short' }) : 'Por confirmar';
+    $('content').innerHTML = `
+      <div class="command-heading"><div><div class="eyebrow">MI ESPACIO ATLANTIC CITY · ${new Date().toLocaleDateString('es-PE',{day:'2-digit',month:'long',year:'numeric'})}</div>
+        <h3>¡Hola, ${esc(client.first_name || state.user.name)}!</h3><p>Descubre tus beneficios, campañas y experiencias disponibles.</p></div>
+        <div class="command-chip"><i></i> Nivel ${esc(client.vip_tier || 'SILVER')} · ${Number(client.vip_score || 0).toLocaleString('es-PE')} puntos</div></div>
+      <div class="stats-grid">
+        ${stat('Beneficios disponibles', redeemable, '✧', 'Asignados y listos para usar')}
+        ${stat('Campañas activas', campaigns.length, '◈', 'Disponibles para tu nivel VIP')}
+        ${stat('Mis reservas', reservations.filter(r => ['PENDING','CONFIRMED'].includes(r.status)).length, '▣', 'Pendientes o confirmadas')}
+        ${stat('Mis solicitudes', tickets.filter(t => !['RESOLVED','CLOSED'].includes(t.status)).length, '▤', 'Tickets en seguimiento')}
+      </div>
+      <section class="panel command-panel wide-panel client-benefits-panel">
+        <div class="panel-head"><div><span class="panel-kicker">PROGRAMA DE FIDELIZACIÓN · ${esc(client.vip_tier || 'SILVER')}</span><h4>Beneficios disponibles para ti</h4><p class="panel-subtitle">Incluye beneficios generales y los correspondientes a tu nivel VIP. Los canjes e históricos se muestran por separado.</p></div><span class="live-pill">${redeemable} listos para usar</span></div>
+        ${available.length ? `<div class="benefit-cards">${available.map(b=>`<article class="benefit-card"><div class="benefit-card-top"><span class="badge green">Disponible</span><span class="muted">${esc(b.tier || 'Todos los niveles')}</span></div><h4>${esc(b.name)}</h4><p>${esc(b.description || 'Beneficio Atlantic City')}</p><div class="benefit-code">Código: <strong>${esc(b.code)}</strong></div>${b.valid_until?`<small>Válido hasta ${esc(String(b.valid_until).slice(0,10))}</small>`:''}</article>`).join('')}</div>` : '<div class="empty">Por ahora no tienes beneficios asignados disponibles. Revisa las campañas activas o vuelve más tarde; las nuevas ventajas elegibles se incorporarán automáticamente.</div>'}
+        ${(portal.benefits || []).some(b=>b.assignment_status==='NOT_ASSIGNED') ? `<h4 class="section-subtitle">También disponibles para tu nivel</h4><div class="benefit-cards">${portal.benefits.filter(b=>b.assignment_status==='NOT_ASSIGNED').map(b=>`<article class="benefit-card"><div class="benefit-card-top"><span class="badge blue">Elegible</span><span class="muted">${esc(b.tier || 'Todos los niveles')}</span></div><h4>${esc(b.name)}</h4><p>${esc(b.description || 'Beneficio Atlantic City')}</p><small>Se está preparando la asignación a tu cuenta.</small></article>`).join('')}</div>` : ''}
       </section>
-
-      <section class="panel password-card">
-        <div class="panel-head">
-          <div>
-            <span class="panel-kicker">SEGURIDAD DE LA CUENTA</span>
-            <h4>Cambiar contraseña</h4>
-          </div>
-        </div>
-        <p class="muted">Para cambiarla, confirma primero tu contraseña actual.</p>
-        <form id="password-form" class="form-stack">
-          <label>Contraseña actual<input name="currentPassword" type="password" autocomplete="current-password" required></label>
-          <label>Nueva contraseña
-            <input name="newPassword" type="password" minlength="12" maxlength="200" autocomplete="new-password" required>
-            <small class="field-note">Mínimo 12 caracteres.</small>
-          </label>
-          <label>Confirmar nueva contraseña<input name="confirmPassword" type="password" minlength="12" maxlength="200" autocomplete="new-password" required></label>
-          <button class="btn secondary" type="submit">Actualizar contraseña</button>
-        </form>
+      <section class="panel command-panel wide-panel"><div class="panel-head"><div><span class="panel-kicker">MARKETING EXCLUSIVO</span><h4>Campañas para tu nivel</h4><p class="panel-subtitle">Promociones activas compatibles con ${esc(client.vip_tier || 'tu nivel')}.</p></div></div>
+        ${campaigns.length ? `<div class="benefit-cards">${campaigns.map(c=>`<article class="benefit-card"><div class="benefit-card-top"><span class="badge green">Activa</span><span class="muted">${esc(c.target_tier || 'Todos los niveles')}</span></div><h4>${esc(c.name)}</h4><p>${esc(c.description || 'Descubre esta experiencia Atlantic City.')}</p><small>${Number(c.benefits_count || 0)} beneficio(s) asociados</small></article>`).join('')}</div>` : '<div class="empty">No hay campañas activas para tu nivel en este momento.</div>'}
       </section>
-    </div>
-  `;
+      <section class="panel command-panel wide-panel"><div class="panel-head"><div><span class="panel-kicker">EXPERIENCIAS</span><h4>Restaurantes y reservas</h4><p class="panel-subtitle">Explora establecimientos y envía una solicitud de reserva.</p></div></div>
+        ${restaurants.length ? `<div class="benefit-cards">${restaurants.map(r=>`<article class="benefit-card"><div class="benefit-card-top"><span class="badge green">Disponible</span><span class="muted">${Number(r.capacity || 0) ? `${Number(r.capacity)} personas` : 'Consultar capacidad'}</span></div><h4>${esc(r.name)}</h4><p>${esc(r.description || 'Restaurante Atlantic City')}</p><small>${esc(r.location || 'Ubicación por confirmar')}</small></article>`).join('')}</div>` : '<div class="empty">No hay restaurantes publicados todavía. Contacta con atención al cliente para recibir ayuda.</div>'}
+        ${restaurants.length ? `<form id="client-reservation-form" class="form-grid client-booking-form"><h4 class="form-grid-title">Solicitar una reserva</h4><label>Restaurante<select name="restaurantId" required>${restaurants.map(r=>`<option value="${esc(r.id)}">${esc(r.name)}</option>`).join('')}</select></label><label>Fecha y hora de inicio<input name="startsAt" type="datetime-local" required></label><label>Fecha y hora de fin<input name="endsAt" type="datetime-local" required></label><label>Número de personas<input name="partySize" type="number" min="1" max="20" value="2" required></label><label class="full-field">Notas (opcional)<input name="notes" maxlength="500" placeholder="Preferencias o solicitudes especiales"></label><button class="btn primary" type="submit">Solicitar reserva</button><p class="muted">La reserva quedará pendiente hasta que el establecimiento la confirme.</p></form>` : ''}
+      </section>
+      <section class="dashboard-grid command-grid"><section class="panel command-panel"><div class="panel-head"><div><span class="panel-kicker">MI ACTIVIDAD</span><h4>Mis reservas</h4></div></div>${reservations.length?`<div class="client-feed">${reservations.map(r=>`<div class="client-feed-row"><div class="client-avatar">▣</div><div class="client-info"><strong>${esc(r.restaurant_name)}</strong><span>${fmtDate(r.starts_at)} · ${Number(r.party_size)} persona(s)</span></div><span class="badge ${r.status==='CONFIRMED'?'green':'blue'}">${esc(titleCase(r.status))}</span></div>`).join('')}</div>`:'<div class="empty">Todavía no tienes reservas. Puedes solicitar una en la sección Restaurantes.</div>'}</section>
+      <section class="panel command-panel"><div class="panel-head"><div><span class="panel-kicker">ATENCIÓN</span><h4>Mis solicitudes</h4></div><button class="text-button" data-go="tickets">Ver tickets ↗</button></div>${tickets.length?`<div class="client-feed">${tickets.slice(0,5).map(t=>`<div class="client-feed-row"><div class="client-avatar">▤</div><div class="client-info"><strong>${esc(t.subject)}</strong><span>${esc(t.ticket_no)} · ${fmtDate(t.created_at)}</span></div><span class="badge blue">${esc(titleCase(t.status))}</span></div>`).join('')}</div>`:'<div class="empty">No tienes solicitudes registradas.</div>'}</section></section>
+      ${(portal.benefitHistory || []).length ? `<section class="panel command-panel wide-panel"><div class="panel-head"><div><span class="panel-kicker">HISTORIAL</span><h4>Beneficios utilizados o anteriores</h4></div></div><div class="client-feed">${portal.benefitHistory.map(b=>`<div class="client-feed-row"><div class="client-avatar">✧</div><div class="client-info"><strong>${esc(b.name)}</strong><span>${esc(b.code)} · ${esc(b.tier || 'General')}</span></div><span class="badge blue">${esc(titleCase(b.status))}</span></div>`).join('')}</div></section>` : ''}
+    `;
+    const form = $('client-reservation-form');
+    if (form) form.addEventListener('submit', async e => {
+      e.preventDefault(); const fd = new FormData(form);
+      const payload = Object.fromEntries(fd.entries()); payload.partySize = Number(payload.partySize);
+      try { const result = await api('/my/reservations', { method: 'POST', body: JSON.stringify(payload) }); toast(result.message || 'Solicitud enviada'); await renderDashboard(); }
+      catch (err) { toast(err.message); }
+    });
+    $('content').querySelectorAll('[data-go]').forEach(b => b.addEventListener('click', () => navigate(b.dataset.go)));
+    return;
+  }
 
-  $('profile-form').onsubmit = async e => {
-    e.preventDefault();
-    const payload = Object.fromEntries(new FormData(e.currentTarget).entries());
-    try {
-      const result = await api('/profile', {
-        method: 'PATCH',
-        body: JSON.stringify(payload),
-      });
-      state.user = { ...state.user, ...result.user };
-      sessionStorage.setItem('ac_user', JSON.stringify(state.user));
-      $('user-name').textContent = state.user.name;
-      $('user-avatar').textContent = state.user.name.trim().charAt(0).toUpperCase();
-      $('top-avatar').textContent = state.user.name.trim().charAt(0).toUpperCase();
-      toast('Tus datos se actualizaron correctamente');
-      await renderProfile();
-    } catch (err) {
-      toast(err.message);
-    }
-  };
+  let d;
+  try {
+    d = await api('/analytics/summary');
+  } catch (e) {
+    $('content').innerHTML = `<section class="panel dashboard-error"><h3>No se pudo cargar el centro de operaciones</h3><p>${esc(e.message)}</p><button class="btn primary" id="retry-dashboard">Reintentar</button></section>`;
+    $('retry-dashboard')?.addEventListener('click', renderDashboard);
+    return;
+  }
+  const m = d.metrics || {};
+  const fmt = v => Number(v || 0).toLocaleString('es-PE');
+  const date = v => v ? new Date(v).toLocaleString('es-PE',{dateStyle:'medium',timeStyle:'short'}) : 'Sin fecha';
+  const metric = (label,value,icon,note='Datos actuales') => stat(esc(label),typeof value==='number' ? fmt(value) : esc(value ?? '—'),icon,esc(note));
+  const rows = (items, render, empty) => items?.length ? `<div class="ops-list">${items.map(render).join('')}</div>` : `<div class="empty">${esc(empty)}</div>`;
+  const panel = (kicker,title,body,action='') => `<section class="panel command-panel ops-panel"><div class="panel-head"><div><span class="panel-kicker">${esc(kicker)}</span><h4>${esc(title)}</h4></div>${action}</div>${body}</section>`;
+  const pill = (value) => `<span class="badge ${value==='ACTIVE'||value==='CONFIRMED'||value==='PUBLISHED'?'green':value==='PENDING'||value==='SCHEDULED'?'amber':'blue'}">${esc(titleCase(value))}</span>`;
+  const feed = (title,sub,status='') => `<div class="ops-row"><div class="ops-row-main"><strong>${esc(title)}</strong><span>${esc(sub)}</span></div>${status?pill(status):''}</div>`;
+  const chart = (items,labelKey,valueKey) => rows(items||[],x=>`<div class="metric-bar-row"><span>${esc(x[labelKey])}</span><div class="metric-track"><i style="width:${Math.max(2,Math.min(100,Number(x[valueKey]||0)/Math.max(1,...items.map(y=>Number(y[valueKey]||0)))*100))}%"></i></div><strong>${fmt(x[valueKey])}</strong></div>`,'No hay datos para este período.');
+  let html = `<div class="command-heading"><div><div class="eyebrow">ATLANTIC CITY · ${new Date().toLocaleDateString('es-PE',{day:'2-digit',month:'long',year:'numeric'})}</div><h3>${d.role==='ADMIN'?'Atlantic City Command Center':d.role==='MARKETING'?'Marketing Operations Center':'Operations Command Center'}</h3><p>${d.role==='ADMIN'?'Visión ejecutiva de clientes, fidelización, experiencias y operación.':d.role==='MARKETING'?'Rendimiento de campañas, segmentación VIP y beneficios.':'Agenda operativa, reservas, restaurantes y solicitudes pendientes.'}</p></div><div class="command-chip"><i></i> Información del CRM</div></div>`;
 
-  $('password-form').onsubmit = async e => {
-    e.preventDefault();
-    const fd = new FormData(e.currentTarget);
-    const currentPassword = fd.get('currentPassword');
-    const newPassword = fd.get('newPassword');
-    const confirmPassword = fd.get('confirmPassword');
-
-    if (newPassword !== confirmPassword) {
-      toast('Las nuevas contraseñas no coinciden');
-      return;
-    }
-
-    try {
-      await api('/profile/password', {
-        method: 'POST',
-        body: JSON.stringify({ currentPassword, newPassword }),
-      });
-      e.currentTarget.reset();
-      toast('Contraseña actualizada correctamente');
-    } catch (err) {
-      toast(err.message);
-    }
-  };
+  if (d.role === 'MARKETING') {
+    html += `<div class="stats-grid">
+      ${metric('Campañas activas',m.activeCampaigns,'◈','En ejecución')}
+      ${metric('Programadas',m.scheduledCampaigns,'◷','Próximas campañas')}
+      ${metric('Finalizadas',m.finishedCampaigns,'✓','Histórico')}
+      ${metric('Clientes alcanzados',m.clientsReached,'♙','Con asignaciones de beneficios')}
+      ${metric('Clientes con consentimiento',m.eligibleClients,'◎','Elegibles para comunicaciones')}
+      ${metric('Beneficios activos',m.totalBenefits,'✧','Disponibles en catálogo')}
+    </div>`;
+    html += panel('PLANIFICACIÓN','Campañas y rendimiento',rows(d.campaigns,c=>feed(c.name,`${c.target_tier||'Todos los niveles'} · ${date(c.starts_at)} — ${date(c.ends_at)} · ${fmt(c.benefits_count)} beneficios · ${fmt(c.assigned_count)} asignados / ${fmt(c.redeemed_count)} canjeados`,c.status),'No hay campañas registradas.'),'<button class="text-button" data-go="campaigns">Gestionar campañas ↗</button>');
+    html += `<div class="dashboard-grid command-grid">${panel('SEGMENTACIÓN','Clientes por nivel VIP',chart(d.tiers,'tier','total'))}${panel('FIDELIZACIÓN','Uso de beneficios de campañas',rows(d.benefitUsage,x=>feed(titleCase(x.status),`${fmt(x.total)} asignación(es)`),'Todavía no hay canjes o asignaciones.'))}</div>`;
+    html += panel('CATÁLOGO','Beneficios y vencimientos',rows(d.benefits,b=>feed(b.name,`${b.tier||'General'} · ${fmt(b.assigned_count)} asignados · ${fmt(b.redeemed_count)} canjes · vence ${date(b.valid_until)}`,b.status),'No hay beneficios registrados.'),'<button class="text-button" data-go="benefits">Ver beneficios ↗</button>');
+    html += panel('AGENDA','Próximos eventos',rows(d.events,e=>feed(e.name,`${e.venue||'Ubicación por confirmar'} · ${date(e.starts_at)} · Aforo ${fmt(e.capacity)} · Inscritos ${fmt(e.registration_count)} · Disponibles ${Math.max(0,Number(e.capacity||0)-Number(e.registration_count||0))}`,e.status),'No hay eventos próximos.'),'<button class="text-button" data-go="events">Ver eventos ↗</button>');
+  } else if (d.role === 'EMPLOYEE') {
+    html += `<div class="stats-grid">
+      ${metric('Reservas de hoy',m.todayReservations,'▣','Agenda del día')}
+      ${metric('Reservas pendientes',m.pendingReservations,'◷','Requieren confirmación')}
+      ${metric('Reservas confirmadas',m.confirmedReservations,'✓','Atendibles')}
+      ${metric('Próximas reservas',m.upcomingReservations,'▦','Desde hoy')}
+      ${metric('Restaurantes activos',m.activeRestaurants,'⌂','Establecimientos')}
+      ${metric('Tickets pendientes',m.pendingTickets,'▤','Solicitudes sin resolver')}
+    </div>`;
+    html += panel('AGENDA OPERATIVA','Reservas de hoy y próximas',rows(d.reservations,r=>feed(r.guest_name,`${r.restaurant_name||'Restaurante'} · ${date(r.starts_at)} · ${fmt(r.party_size)} persona(s) · VIP ${r.vip_tier||'—'}${r.notes?' · '+r.notes:''}`,r.status),'No hay reservas próximas.'),'<button class="text-button" data-go="reservations">Gestionar reservas ↗</button>');
+    html += `<div class="dashboard-grid command-grid">${panel('ESTABLECIMIENTOS','Restaurantes activos',rows(d.restaurants,r=>feed(r.name,`${r.location||'Ubicación no registrada'} · Capacidad ${fmt(r.capacity)}`,'ACTIVE'),'No hay restaurantes activos.'))}${panel('ATENCIÓN','Tickets pendientes',rows(d.tickets,t=>feed(t.subject,`${t.ticket_no} · ${titleCase(t.priority)} · ${date(t.created_at)}`,t.status),'No hay tickets pendientes.'),'<button class="text-button" data-go="tickets">Abrir atención ↗</button>')}</div>`;
+    html += `<div class="dashboard-grid command-grid">${panel('MARKETING','Campañas vigentes',rows(d.campaigns,c=>feed(c.name,`Nivel ${c.target_tier||'general'} · hasta ${date(c.ends_at)}`,c.status),'No hay campañas activas.'))}${panel('FIDELIZACIÓN','Beneficios disponibles',rows(d.benefits,b=>feed(b.name,`${b.tier||'General'} · vence ${date(b.valid_until)}`,'AVAILABLE'),'No hay beneficios vigentes.'))}</div>`;
+    html += panel('AGENDA','Próximos eventos',rows(d.events,e=>feed(e.name,`${e.venue||'Ubicación por confirmar'} · ${date(e.starts_at)} · Aforo ${fmt(e.capacity)} · Inscritos ${fmt(e.registration_count)} · Disponibles ${Math.max(0,Number(e.capacity||0)-Number(e.registration_count||0))}`,e.status),'No hay eventos próximos.'),'<button class="text-button" data-go="events">Ver eventos ↗</button>');
+  } else {
+    html += `<div class="stats-grid">
+      ${metric('Clientes registrados',m.clients,'♙','Base total')}
+      ${metric('Clientes SILVER',m.silver,'◇','Nivel VIP')}
+      ${metric('Clientes GOLD',m.gold,'✧','Nivel VIP')}
+      ${metric('Clientes PLATINUM',m.platinum,'♛','Nivel VIP')}
+      ${metric('Usuarios activos',m.users,'◎','Cuentas habilitadas')}
+      ${metric('Empleados activos',m.employees,'♟','Marketing y operaciones')}
+      ${metric('Campañas activas',m.activeCampaigns,'◈','En ejecución')}
+      ${metric('Campañas programadas',m.scheduledCampaigns,'◷','Próximas')}
+      ${metric('Beneficios activos',m.activeBenefits,'✧','Catálogo')}
+      ${metric('Beneficios disponibles',m.availableBenefits,'✓','Dentro de vigencia')}
+      ${metric('Reservas pendientes',m.pendingReservations,'◷','Requieren confirmación')}
+      ${metric('Reservas confirmadas',m.confirmedReservations,'▣','Confirmadas')}
+      ${metric('Restaurantes activos',m.activeRestaurants,'⌂','Establecimientos')}
+      ${metric('Tickets abiertos',m.openTickets,'▤','No resueltos')}
+      ${metric('Ventas registradas',m.salesCount,'↗','Todas las operaciones')}
+      ${metric('Facturación del período',`S/ ${Number(m.revenuePeriod||0).toLocaleString('es-PE',{minimumFractionDigits:2})}`,'S/','Ventas pagadas del mes actual')}
+    </div>`;
+    html += panel('MARKETING','Campañas',rows(d.campaigns,c=>feed(c.name,`${c.target_tier||'Todos los niveles'} · ${date(c.starts_at)} — ${date(c.ends_at)} · ${fmt(c.benefits_count)} beneficios`,c.status),'No hay campañas.'),'<button class="text-button" data-go="campaigns">Ver campañas ↗</button>');
+    html += `<div class="dashboard-grid command-grid">${panel('FIDELIZACIÓN','Beneficios',rows(d.benefits,b=>feed(b.name,`${b.tier||'General'} · ${fmt(b.assigned_count)} asignados · ${fmt(b.redeemed_count)} canjes · vence ${date(b.valid_until)}`,b.status),'No hay beneficios.'),'<button class="text-button" data-go="benefits">Ver beneficios ↗</button>')}${panel('RESTAURANTES','Establecimientos',rows(d.restaurants,r=>feed(r.name,`${r.location||'Ubicación no registrada'} · Capacidad ${fmt(r.capacity)}`,r.active?'ACTIVE':'INACTIVE'),'No hay restaurantes.'))}</div>`;
+    html += panel('RESERVAS','Actividad de reservas',rows(d.reservations,r=>feed(r.guest_name,`${r.restaurant_name||'Restaurante'} · ${date(r.starts_at)} · ${fmt(r.party_size)} persona(s) · VIP ${r.vip_tier||'—'}`,r.status),'No hay reservas.'),'<button class="text-button" data-go="reservations">Ver reservas ↗</button>');
+    html += `<div class="dashboard-grid command-grid">${panel('EVENTOS','Agenda de eventos',rows(d.events,e=>feed(e.name,`${e.venue||'Ubicación por confirmar'} · ${date(e.starts_at)} · Aforo ${fmt(e.capacity)} · Inscritos ${fmt(e.registration_count)} · Disponibles ${Math.max(0,Number(e.capacity||0)-Number(e.registration_count||0))}`,e.status),'No hay eventos.'),'<button class="text-button" data-go="events">Ver eventos ↗</button>')}${panel('ATENCIÓN','Tickets abiertos',rows(d.tickets,t=>feed(t.subject,`${t.ticket_no} · ${titleCase(t.priority)} · ${date(t.created_at)}`,t.status),'No hay tickets abiertos.'),'<button class="text-button" data-go="tickets">Ver tickets ↗</button>')}</div>`;
+    html += `<section class="panel command-panel wide-panel analytics-panel"><div class="panel-head"><div><span class="panel-kicker">INTELIGENCIA DE NEGOCIO</span><h4>Indicadores y tendencias</h4></div></div><div class="analytics-grid">${panel('CLIENTES','Distribución VIP',chart(d.charts?.tiers,'tier','total'))}${panel('CRECIMIENTO','Nuevos clientes por mes',chart(d.charts?.monthlyClients,'month','total'))}${panel('VENTAS','Ventas pagadas por mes',chart(d.charts?.monthlySales,'month','total'))}${panel('SOPORTE','Tickets por estado',chart(d.charts?.tickets,'status','total'))}</div></section>`;
+    html += `<div class="dashboard-grid command-grid">${panel('CLIENTES','Nuevos registros',rows(d.recentClients,c=>feed(`${c.first_name} ${c.last_name}`,`${c.email||'Sin correo'} · ${date(c.created_at)}`,c.vip_tier),'No hay clientes recientes.'),'<button class="text-button" data-go="clients">Ver clientes ↗</button>')}${panel('ACTIVIDAD','Registro reciente',rows(d.activity,a=>feed(a.action,`${a.actor_name||'Sistema'} · ${a.resource||''} · ${date(a.created_at)}`),'No hay actividad reciente.'))}</div><div class="dashboard-grid command-grid">${panel('COMERCIAL','Ventas recientes',rows(d.recentSales,s=>feed(s.external_id,`${s.currency||'PEN'} ${Number(s.amount||0).toLocaleString('es-PE',{minimumFractionDigits:2})} · ${date(s.sold_at)}`,s.status),'No hay ventas registradas.'),'<button class="text-button" data-go="sales">Ver ventas ↗</button>')}</div>`;
+  }
+  $('content').innerHTML = html;
+  $('content').querySelectorAll('[data-go]').forEach(b => b.addEventListener('click', () => navigate(b.dataset.go)));
 }
 
 const configs = {
@@ -883,6 +843,7 @@ function badge(v) {
 
 async function renderModule(key) {
   const c = configs[key];
+  if (!c) throw new Error(`El módulo "${key}" no tiene configuración de interfaz. Contacta al administrador.`);
   const rows = await api(c.endpoint);
   state.cache[key] = rows;
 

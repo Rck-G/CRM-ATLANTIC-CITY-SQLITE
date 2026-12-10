@@ -18,7 +18,6 @@ function getDatabase() {
 }
 function translate(sqlText) {
   let q = String(sqlText).trim();
-  // Compatibility layer for the small T-SQL subset used by the existing CRM API.
   q = q.replace(/\bTOP\s*\(\s*(\d+)\s*\)/ig, '/*TOP:$1*/');
   const top = (q.match(/\/\*TOP:(\d+)\*\//) || [])[1];
   q = q.replace(/\/\*TOP:\d+\*\//, '');

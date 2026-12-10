@@ -1,5 +1,3 @@
--- Migration 001: UUID-like demo IDs to readable prefixed IDs.
--- Run once against an existing CRM SQLite database.
 PRAGMA foreign_keys = OFF;
 BEGIN TRANSACTION;
 UPDATE users SET client_id='CLI-001' WHERE client_id='10000000-0000-4000-8000-000000000001';

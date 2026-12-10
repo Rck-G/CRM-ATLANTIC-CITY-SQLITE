@@ -1,0 +1,12 @@
+Variables para Railway (no subir secretos reales al repositorio):
+
+NODE_ENV=production
+HOST=0.0.0.0
+TRUST_PROXY=true
+SQLITE_FILE=/data/atlantic_crm.db
+JWT_SECRET=<generar una cadena aleatoria de al menos 48 caracteres>
+JWT_EXPIRES_IN=8h
+INTEGRATION_WEBHOOK_SECRET=<generar otro secreto aleatorio independiente>
+
+Crear un Volume y montarlo en /data antes de iniciar el servicio.
+No configurar FRONTEND_ORIGIN salvo que el frontend se aloje en otro dominio.

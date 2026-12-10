@@ -9,7 +9,7 @@ if(fs.existsSync(envPath)){
 }
 const env=[
   'PORT=3000',
-  'HOST=127.0.0.1',
+  'HOST=0.0.0.0',
   'SQLITE_FILE=./database/atlantic_crm.db',
   `JWT_SECRET=${crypto.randomBytes(48).toString('hex')}`,
   'JWT_EXPIRES_IN=8h',

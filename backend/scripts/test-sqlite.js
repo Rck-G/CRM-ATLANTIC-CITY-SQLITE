@@ -41,7 +41,30 @@ const db = require('../src/db');
     const benefits=await db.query(`SELECT b.name,b.description,b.code,ba.status AS assignment_status FROM benefit_assignments ba INNER JOIN benefits b ON b.id=ba.benefit_id WHERE ba.client_id=@cid`,{cid:'test-client'});
     assert.equal(benefits.recordset.length,1,'El cliente debe recuperar los beneficios asignados');
     assert.equal(benefits.recordset[0].assignment_status,'AVAILABLE');
-    console.log('OK: esquema SQLite, reglas VIP, consultas parametrizadas, TOP, transacciones, tickets abiertos y beneficios por cliente.');
+    // Las asignaciones automáticas deben respetar el nivel VIP y ser idempotentes.
+    await db.query("UPDATE dbo.clients SET vip_tier='GOLD' WHERE id=@id",{id:'test-client'});
+    await db.query("INSERT dbo.benefits(id,name,code,tier,status,max_redemptions,redeemed_count,created_at,updated_at) VALUES('benefit-gold','Gold perk','GOLD-01','GOLD','AVAILABLE',10,0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)");
+    await db.query("INSERT dbo.benefits(id,name,code,tier,status,max_redemptions,redeemed_count,created_at,updated_at) VALUES('benefit-platinum','Platinum perk','PLAT-01','PLATINUM','AVAILABLE',10,0,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP)");
+    const autoAssign = () => db.query(`INSERT OR IGNORE INTO benefit_assignments(id,client_id,benefit_id,assigned_at,status)
+      SELECT 'ASG-' || lower(hex(randomblob(12))),@cid,b.id,CURRENT_TIMESTAMP,'AVAILABLE' FROM benefits b
+      WHERE b.status='AVAILABLE' AND (b.tier IS NULL OR b.tier='' OR b.tier=@tier)
+      AND (b.valid_from IS NULL OR date(b.valid_from)<=date('now'))
+      AND (b.valid_until IS NULL OR date(b.valid_until)>=date('now'))
+      AND (b.max_redemptions IS NULL OR b.redeemed_count<b.max_redemptions)
+      AND NOT EXISTS(SELECT 1 FROM benefit_assignments a WHERE a.client_id=@cid AND a.benefit_id=b.id)`,{cid:'test-client',tier:'GOLD'});
+    await autoAssign(); await autoAssign();
+    const automatic=await db.query("SELECT b.id FROM benefit_assignments a JOIN benefits b ON b.id=a.benefit_id WHERE a.client_id='test-client' AND b.id IN ('benefit-gold','benefit-platinum')");
+    assert.deepEqual(automatic.recordset.map(x=>x.id),['benefit-gold'],'Solo se asignan beneficios que coinciden con el nivel y no se duplican');
+    await db.query(`INSERT INTO benefit_assignments(id,client_id,benefit_id,assigned_at,status) VALUES('bad-assignment','test-client','benefit-platinum',CURRENT_TIMESTAMP,'AVAILABLE')`);
+    await db.query(`UPDATE benefit_assignments SET status='REVOKED' WHERE client_id=@cid AND status='AVAILABLE' AND EXISTS (SELECT 1 FROM benefits b WHERE b.id=benefit_assignments.benefit_id AND b.tier IS NOT NULL AND b.tier<>'' AND b.tier<>@tier)`,{cid:'test-client',tier:'GOLD'});
+    const revoked=await db.query("SELECT status FROM benefit_assignments WHERE id='bad-assignment'");
+    assert.equal(revoked.recordset[0].status,'REVOKED','Las asignaciones disponibles incompatibles se revocan sin borrar historial');
+    await db.query(`UPDATE dbo.benefit_assignments SET status='AVAILABLE' WHERE id='bad-assignment' AND EXISTS (SELECT 1 FROM benefits b WHERE b.id=benefit_assignments.benefit_id AND b.status='AVAILABLE' AND (b.tier IS NULL OR b.tier='' OR b.tier=@tier))`,{tier:'PLATINUM'});
+    const restored=await db.query("SELECT status FROM benefit_assignments WHERE id='bad-assignment'");
+    assert.equal(restored.recordset[0].status,'AVAILABLE','Una asignación puede restaurarse cuando el cliente recupera el nivel elegible');
+    const tierStats=await db.query('SELECT vip_tier AS tier,COUNT(*) AS total FROM dbo.clients GROUP BY vip_tier');
+    assert.equal(Number(tierStats.recordset.find(x=>x.tier==='GOLD').total),1,'Las estadísticas por nivel deben agrupar clientes');
+    console.log('OK: esquema e integridad SQLite, reglas VIP, consultas parametrizadas, transacciones, tickets, beneficios por nivel e idempotencia de asignación.');
   } finally {
     await db.close();
     for(const suffix of ['', '-shm', '-wal']) try{fs.unlinkSync(file+suffix);}catch{}
