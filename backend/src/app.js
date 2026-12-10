@@ -20,8 +20,8 @@ if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
   console.warn('ADVERTENCIA: ' + message);
 }
 
-// Railway y otros PaaS terminan TLS en un proxy y enrutan al puerto asignado.
-app.set('trust proxy', process.env.TRUST_PROXY === 'true' ? 1 : false);
+// Configuración del proxy inverso de Railway
+app.set('trust proxy', 1);
 
 app.disable('x-powered-by');
 
