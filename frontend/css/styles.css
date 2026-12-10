@@ -3842,3 +3842,58 @@ footer {
     gap: 8px;
   }
 }
+
+
+/* Corrección de contraste de la barra lateral en modo claro.
+   Mantiene el fondo claro y garantiza legibilidad de navegación,
+   marca, perfil y estados interactivos. */
+html[data-theme="light"] #sidebar.sidebar {
+  background: #fffefa !important;
+  color: #302d27 !important;
+  border-right-color: #e3ded4 !important;
+}
+html[data-theme="light"] #sidebar .brand strong {
+  color: #25231f !important;
+}
+html[data-theme="light"] #sidebar .brand span,
+html[data-theme="light"] #sidebar .nav-caption,
+html[data-theme="light"] #sidebar .user-mini span,
+html[data-theme="light"] #sidebar .profile-arrow {
+  color: #746f65 !important;
+}
+html[data-theme="light"] #sidebar #navigation .nav-item {
+  color: #403c35 !important;
+  opacity: 1 !important;
+  text-shadow: none !important;
+}
+html[data-theme="light"] #sidebar #navigation .nav-item .nav-icon {
+  color: #9b7b43 !important;
+  opacity: 1 !important;
+}
+html[data-theme="light"] #sidebar #navigation .nav-item:hover {
+  background: #f0ede6 !important;
+  color: #211f1b !important;
+}
+html[data-theme="light"] #sidebar #navigation .nav-item.active {
+  background: #171614 !important;
+  color: #fffefa !important;
+  box-shadow: inset 3px 0 #c3a46b !important;
+}
+html[data-theme="light"] #sidebar #navigation .nav-item.active .nav-icon {
+  color: #ead9b5 !important;
+}
+html[data-theme="light"] #sidebar .user-mini {
+  color: #25231f !important;
+  border-color: #e3ded4 !important;
+}
+html[data-theme="light"] #sidebar .user-mini strong {
+  color: #25231f !important;
+}
+html[data-theme="light"] #sidebar .btn.ghost {
+  background: #242321 !important;
+  color: #fffefa !important;
+  border-color: #39362f !important;
+}
+html[data-theme="light"] #sidebar .btn.ghost:hover {
+  background: #39362f !important;
+}
