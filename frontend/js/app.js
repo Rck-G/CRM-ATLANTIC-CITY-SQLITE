@@ -97,7 +97,7 @@ let bootstrapAvailable = true;
 function showAuth(which = 'login') {
   if (which === 'bootstrap' && !bootstrapAvailable) which = 'login';
 
-  ['login-form', 'register-form', 'bootstrap-form'].forEach(id => {
+  ['login-form', 'register-form', 'bootstrap-form', 'forgot-form', 'reset-form'].forEach(id => {
     $(id).classList.toggle('hidden', id !== `${which}-form`);
   });
 
@@ -105,12 +105,20 @@ function showAuth(which = 'login') {
     ? 'Crear cuenta de cliente'
     : which === 'bootstrap'
       ? 'Configurar administrador'
+      : which === 'forgot'
+        ? 'Recuperar contraseña'
+        : which === 'reset'
+          ? 'Crear nueva contraseña'
       : 'Bienvenido al CRM';
 
   $('auth-subtitle').textContent = which === 'register'
     ? 'Registra tus datos para acceder a Atlantic City.'
     : which === 'bootstrap'
       ? 'Crea la cuenta que administrará el CRM.'
+      : which === 'forgot'
+        ? 'Te enviaremos instrucciones si el correo está asociado a una cuenta activa.'
+        : which === 'reset'
+          ? 'El enlace es de un solo uso y vence en 30 minutos.'
       : 'Ingresa para administrar clientes y operaciones.';
 
   $('auth-message').textContent = '';
@@ -597,8 +605,9 @@ const configs = {
       ['dni', 'DNI / Documento', 'text', true],
       ['firstName', 'Nombres', 'text', true],
       ['lastName', 'Apellidos', 'text', true],
-      ['email', 'Correo electrónico', 'email'],
+      ['email', 'Correo electrónico (usuario de acceso)', 'email', true],
       ['phone', 'Teléfono', 'text'],
+      ['password', 'Contraseña inicial (mínimo 12 caracteres)', 'password', true],
       ['consentMarketing', 'Acepta comunicaciones', 'checkbox'],
     ],
     cols: [
@@ -982,6 +991,7 @@ function renderRows(key, rows) {
         <div class="row-actions">
           ${key === 'clients' ? `<button class="text-button" data-action="detail" data-id="${r.id}">Ficha</button>` : ''}
           ${key === 'clients' && state.user.role === 'ADMIN' ? `
+            ${!r.hasAccount ? `<button class="text-button" data-action="account" data-id="${r.id}">Crear acceso</button>` : '<span class="muted">Acceso creado</span>'}
             <button class="text-button" data-action="tier" data-id="${r.id}">Nivel VIP</button>
             <button class="text-button" data-action="tier-auto" data-id="${r.id}">Automático</button>
             <button class="text-button" data-action="points" data-id="${r.id}">Puntos ±</button>
@@ -1036,7 +1046,8 @@ function actionForm(title, description, fields, onSave, saveLabel = 'Guardar cam
         </label>
       `;
     }
-    return `<label>${label}<input name="${name}" type="${type}" value="${esc(val)}" ${type === 'number' ? 'step="any"' : ''} required></label>`;
+    const extra = type === 'password' ? 'minlength="12" maxlength="200" autocomplete="new-password"' : type === 'email' ? 'autocomplete="email"' : type === 'number' ? 'step="any"' : '';
+    return `<label>${label}<input name="${name}" type="${type}" value="${type === 'password' ? '' : esc(val)}" ${extra} required></label>`;
   }).join('');
 
   wrap.innerHTML = `
@@ -1119,6 +1130,24 @@ async function rowAction(key, action, id) {
           <h4>Actividad reciente</h4>
           ${(d.activity || []).map(a => `<p class="muted">${esc(a.kind)} · ${esc(a.occurred_at)}</p>`).join('') || '<p class="muted">Sin actividad.</p>'}
         `
+      );
+      return;
+    }
+
+    if (action === 'account') {
+      actionForm(
+        'Crear acceso del cliente',
+        `Se creará una cuenta CLIENT vinculada a ${r.firstName || ''} ${r.lastName || ''}. La contraseña no se podrá consultar después; entrégala al cliente de forma segura.`,
+        [
+          ['email', 'Correo para iniciar sesión', 'email', r.email || ''],
+          ['password', 'Contraseña inicial (mínimo 12 caracteres)', 'password', ''],
+        ],
+        async p => {
+          await api(`/clients/${id}/account`, { method: 'POST', body: JSON.stringify(p) });
+          toast('Cuenta de acceso creada. Comparte las credenciales de forma segura.');
+          navigate('clients');
+        },
+        'Crear cuenta'
       );
       return;
     }
@@ -1500,7 +1529,7 @@ async function openForm(key, record = null) {
   if (key === 'reservations') restaurants = await api('/restaurants');
   if (key === 'benefits') campaigns = await api('/campaigns');
 
-  const fields = c.fields || [];
+  const fields = (c.fields || []).filter(([name]) => !(key === 'clients' && record && name === 'password'));
   const wrap = document.createElement('div');
   wrap.className = 'modal-backdrop';
 
@@ -1550,7 +1579,9 @@ async function openForm(key, record = null) {
               </label>
             `;
           }
-          return `<label>${label}<input name="${name}" type="${type}" value="${esc(val)}" ${extra === true ? 'required' : ''} ${type === 'number' ? 'min="0"' : ''}></label>`;
+          const inputValue = type === 'password' ? '' : val;
+          const passwordAttrs = type === 'password' ? 'minlength="12" maxlength="200" autocomplete="new-password"' : '';
+          return `<label>${label}<input name="${name}" type="${type}" value="${esc(inputValue)}" ${extra === true ? 'required' : ''} ${passwordAttrs} ${type === 'number' ? 'min="0"' : ''}></label>`;
         }).join('')}
       </div>
       <div class="modal-footer">
@@ -1619,6 +1650,16 @@ $('login-btn').onclick = async () => {
     state.user = r.user;
     sessionStorage.setItem('ac_token', r.token);
     sessionStorage.setItem('ac_user', JSON.stringify(r.user));
+    if (r.mustChangePassword) {
+      const currentPassword = $('login-password').value;
+      const nextPassword = window.prompt('Por seguridad, crea una contraseña personal nueva (mínimo 12 caracteres):');
+      if (!nextPassword || nextPassword.length < 12 || nextPassword.length > 200) {
+        logout();
+        throw new Error('Debes establecer una contraseña de al menos 12 caracteres para continuar.');
+      }
+      await api('/profile/password', { method: 'POST', body: JSON.stringify({ currentPassword, newPassword: nextPassword }) });
+      toast('Contraseña actualizada.');
+    }
     enterApp();
   } catch (e) {
     $('auth-message').textContent = e.message;
@@ -1678,6 +1719,24 @@ $('bootstrap-btn').onclick = async () => {
   }
 };
 
+$('show-forgot').onclick = () => { $('forgot-email').value = $('login-email').value; showAuth('forgot'); };
+$('forgot-back').onclick = () => showAuth('login');
+$('reset-back').onclick = () => showAuth('login');
+$('forgot-btn').onclick = async () => {
+  try {
+    const r = await fetch(API + '/auth/forgot-password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: $('forgot-email').value }) });
+    const data = await r.json(); if (!r.ok) throw new Error(data.error || 'No se pudo procesar la solicitud');
+    $('auth-message').textContent = data.message;
+  } catch (error) { $('auth-message').textContent = error.message; }
+};
+$('reset-btn').onclick = async () => {
+  try {
+    const r = await fetch(API + '/auth/reset-password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: $('reset-token').value, password: $('reset-password').value }) });
+    const data = await r.json(); if (!r.ok) throw new Error(data.error || 'No se pudo restablecer la contraseña');
+    showAuth('login'); $('auth-message').textContent = data.message; history.replaceState({}, '', location.pathname);
+  } catch (error) { $('auth-message').textContent = error.message; }
+};
+
 $('show-register').onclick = () => showAuth('register');
 $('show-login').onclick = () => showAuth('login');
 $('show-bootstrap').onclick = () => showAuth('bootstrap');
@@ -1699,7 +1758,10 @@ $('sidebar-profile').onclick = () => navigate('profile');
 
 checkBootstrapStatus();
 
-if (state.token && state.user) {
+const resetTokenFromUrl = new URLSearchParams(location.search).get('reset');
+if (resetTokenFromUrl) { $('reset-token').value = resetTokenFromUrl; showAuth('reset'); }
+
+if (!resetTokenFromUrl && state.token && state.user) {
   api('/auth/me')
     .then(u => {
       state.user = { ...state.user, ...u };

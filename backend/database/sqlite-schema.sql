@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS users (
  email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
  role TEXT NOT NULL CONSTRAINT DF_users_role DEFAULT 'CLIENT'
    CONSTRAINT CK_users_role CHECK (role IN ('ADMIN','EMPLOYEE','MARKETING','CLIENT')),
- client_id TEXT NULL, is_active INTEGER NOT NULL CONSTRAINT DF_users_active DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+ client_id TEXT NULL, is_active INTEGER NOT NULL CONSTRAINT DF_users_active DEFAULT 1, must_change_password INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
  CONSTRAINT FK_users_clients FOREIGN KEY(client_id) REFERENCES clients(id)
 );
 CREATE TABLE IF NOT EXISTS clients (
@@ -148,3 +148,15 @@ CREATE TABLE IF NOT EXISTS loyalty_tier_history (
 INSERT OR IGNORE INTO loyalty_tier_rules(tier,min_points) VALUES ('SILVER',0),('GOLD',500),('PLATINUM',1500);
 INSERT OR IGNORE INTO loyalty_point_rules(id,rule_key,name,source,points_per_unit,unit_amount,active)
  VALUES('LPR-001','POS_PURCHASE','Compras generales','POS',1,1,1);
+
+
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+ id TEXT NOT NULL PRIMARY KEY,
+ user_id TEXT NOT NULL,
+ token_hash TEXT NOT NULL UNIQUE,
+ expires_at TEXT NOT NULL,
+ used_at TEXT NULL,
+ created_at TEXT NOT NULL,
+ FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_password_reset_user ON password_reset_tokens(user_id,expires_at);

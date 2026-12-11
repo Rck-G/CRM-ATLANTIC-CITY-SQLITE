@@ -14,6 +14,11 @@ function getDatabase() {
   database.exec('PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 8000;');
   const schema = fs.readFileSync(path.join(__dirname, '../database/sqlite-schema.sql'), 'utf8');
   database.exec(schema);
+  // Migración incremental compatible con bases SQLite ya existentes.
+  const userColumns = database.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+  if (!userColumns.includes('must_change_password')) {
+    database.exec('ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0');
+  }
   return database;
 }
 function translate(sqlText) {

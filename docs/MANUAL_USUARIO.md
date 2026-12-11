@@ -25,7 +25,11 @@ Los permisos efectivos dependen de las validaciones del backend.
 
 ## 3. Clientes
 
-El registro de cliente solicita los datos de identificación y contacto definidos por el formulario. El sistema valida campos obligatorios y evita duplicidades mediante restricciones de datos. El consentimiento de marketing debe registrar la decisión real de la persona.
+Al crear un cliente desde el panel administrativo, complete documento, nombres, apellidos, correo y contraseña inicial (mínimo 12 caracteres). El CRM crea en una sola operación el registro del cliente y su cuenta de acceso con rol CLIENT. El correo será su usuario de inicio de sesión. La contraseña se almacena mediante hash bcrypt y no puede consultarse después; entréguela al cliente por un canal seguro.
+
+Para clientes que ya existían antes de esta mejora, use la acción **Crear acceso** en la fila del cliente. Indique el correo que utilizará para iniciar sesión y una contraseña inicial. Cuando la cuenta ya exista, la interfaz mostrará **Acceso creado**. El sistema impide vincular más de una cuenta al mismo cliente y evita reutilizar un correo registrado.
+
+El cliente inicia sesión desde la pantalla habitual con su correo y contraseña. Después puede cambiar la contraseña desde **Mi perfil**. Las contraseñas deben tener al menos 12 caracteres. El consentimiento de marketing debe registrar la decisión real de la persona.
 
 Los clientes autenticados solo deben acceder a su propia información y a los tickets asociados que la aplicación les permita consultar.
 

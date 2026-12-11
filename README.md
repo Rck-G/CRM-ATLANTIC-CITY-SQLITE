@@ -171,3 +171,13 @@ Esta versión amplía los dashboards de `ADMIN`, `MARKETING` y `EMPLOYEE` median
 - **CLIENT:** conserva el portal y dashboard de actividad propia existente.
 - **Temas:** reglas finales centralizadas para superficies, textos, formularios, selectores, tablas, modales, notificaciones, estados y navegación lateral en modo claro y oscuro.
 - **Roles:** se mantienen los cuatro roles realmente presentes en el esquema (`ADMIN`, `MARKETING`, `EMPLOYEE`, `CLIENT`). No se inventan roles de Gerencia o Atención al Cliente porque no existen en la base incluida.
+
+
+## Seguridad, recuperación y respaldos
+
+- Las cuentas creadas por administración reciben `must_change_password=1` y deben cambiar la contraseña en el primer acceso.
+- Registro público: define `ALLOW_PUBLIC_REGISTRATION=false` para deshabilitar el autorregistro y permitir altas solo desde administración.
+- Recuperación de contraseña: configura `RESEND_API_KEY`, `MAIL_FROM` y `APP_URL` (URL pública del servicio). El enlace expira en 30 minutos y es de un solo uso. Sin estas variables, el formulario responde de forma genérica pero no puede enviar correos.
+- Respaldos SQLite automáticos: configura `SQLITE_FILE=/data/atlantic_crm.db` y `BACKUP_DIR=/data/backups` en Railway. Se genera un respaldo al iniciar y luego cada 24 horas; se conservan 30 días por defecto. El directorio debe estar en un volumen persistente o replicarse externamente para sobrevivir a la pérdida del volumen.
+- Ejecuta `npm run backup:sqlite` para crear y verificar un respaldo manual.
+- No compartas `backend/.env`; utiliza `backend/.env.example` como plantilla y define secretos en Railway Variables.

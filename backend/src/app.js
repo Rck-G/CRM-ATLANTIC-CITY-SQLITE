@@ -68,13 +68,16 @@ const auth = asyncRoute(async (req, res, next) => {
   try {
     const p = jwt.verify(h.slice(7), process.env.JWT_SECRET);
     const r = await db.query(
-      'SELECT id,name,email,role,client_id FROM dbo.users WHERE id=@id AND is_active=1',
+      'SELECT id,name,email,role,client_id,must_change_password FROM dbo.users WHERE id=@id AND is_active=1',
       { id: p.sub }
     );
     if (!r.recordset.length) {
       return res.status(401).json({ error: 'Usuario inactivo o inexistente' });
     }
     req.user = r.recordset[0];
+    if (Number(req.user.must_change_password) === 1 && !(req.method === 'POST' && req.path === '/profile/password') && !(req.method === 'GET' && req.path === '/auth/me') && !(req.method === 'POST' && req.path === '/auth/logout')) {
+      return res.status(403).json({ error: 'Debes cambiar tu contraseña inicial antes de continuar.', code: 'PASSWORD_CHANGE_REQUIRED' });
+    }
     next();
   } catch (e) {
     if (e.name === 'JsonWebTokenError' || e.name === 'TokenExpiredError') {
@@ -168,7 +171,7 @@ app.post('/api/auth/login', rateLimit({
   const email = String(req.body.email || '').trim().toLowerCase();
   const password = String(req.body.password || '');
   const r = await db.query(
-    'SELECT TOP (1) id,name,email,password_hash,role,client_id,is_active FROM dbo.users WHERE email=@email',
+    'SELECT TOP (1) id,name,email,password_hash,role,client_id,is_active,must_change_password FROM dbo.users WHERE email=@email',
     { email }
   );
   const u = r.recordset[0];
@@ -176,7 +179,7 @@ app.post('/api/auth/login', rateLimit({
     return res.status(401).json({ error: 'Correo o contraseña incorrectos' });
   }
   const user = { id: u.id, name: u.name, email: u.email, role: u.role, client_id: u.client_id };
-  res.json({ token: sign(user), user });
+  res.json({ token: sign(user), user, mustChangePassword: Number(u.must_change_password) === 1 });
 }));
 
 app.get('/api/auth/me', auth, (req, res) => res.json(req.user));
@@ -190,6 +193,9 @@ app.post('/api/auth/register', rateLimit({
   standardHeaders: true,
   legacyHeaders: false
 }), asyncRoute(async (req, res) => {
+  if (process.env.ALLOW_PUBLIC_REGISTRATION === 'false') {
+    return res.status(403).json({ error: 'El registro público está deshabilitado. Solicita acceso al administrador.' });
+  }
   const d = req.body || {};
   const dni = String(d.dni || '').trim();
   const firstName = String(d.firstName || '').trim();
@@ -254,6 +260,71 @@ app.post('/api/auth/register', rateLimit({
     }
     throw e;
   }
+}));
+
+
+// Recuperación de contraseña: respuesta genérica, token aleatorio de un solo uso y expiración corta.
+const passwordResetLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 5, standardHeaders: true, legacyHeaders: false });
+app.post('/api/auth/forgot-password', passwordResetLimiter, asyncRoute(async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 190) {
+    return res.status(400).json({ error: 'Introduce un correo electrónico válido.' });
+  }
+  const generic = { message: 'Si el correo corresponde a una cuenta activa, recibirás instrucciones para restablecer la contraseña.' };
+  const found = await db.query('SELECT id,email FROM dbo.users WHERE email=@email AND is_active=1', { email });
+  if (!found.recordset.length || !process.env.RESEND_API_KEY || !process.env.MAIL_FROM || !process.env.APP_URL) return res.json(generic);
+
+  const rawToken = crypto.randomBytes(32).toString('base64url');
+  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+  const expires = new Date(Date.now() + 30 * 60 * 1000).toISOString().slice(0, 19).replace('T', ' ');
+  await db.query('UPDATE password_reset_tokens SET used_at=CURRENT_TIMESTAMP WHERE user_id=@uid AND used_at IS NULL', { uid: found.recordset[0].id });
+  await db.query(`INSERT INTO password_reset_tokens(id,user_id,token_hash,expires_at,created_at)
+    VALUES(@id,@uid,@hash,@expires,CURRENT_TIMESTAMP)`, {
+    id: id('RST', 'password_reset_tokens'), uid: found.recordset[0].id, hash: tokenHash, expires
+  });
+  const link = `${process.env.APP_URL.replace(/\/$/, '')}/?reset=${encodeURIComponent(rawToken)}`;
+  try {
+    const mail = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(10000),
+      body: JSON.stringify({ from: process.env.MAIL_FROM, to: [email], subject: 'Restablece tu contraseña - Atlantic City',
+        html: `<p>Recibimos una solicitud para restablecer tu contraseña.</p><p><a href="${link}">Crear una nueva contraseña</a></p><p>El enlace vence en 30 minutos y solo puede utilizarse una vez. Si no solicitaste este cambio, ignora este mensaje.</p>` })
+    });
+    if (!mail.ok) throw new Error(`Resend respondió ${mail.status}`);
+  } catch (error) {
+    console.error('No se pudo enviar el correo de recuperación:', error.message);
+    await db.query('UPDATE password_reset_tokens SET used_at=CURRENT_TIMESTAMP WHERE token_hash=@hash', { hash: tokenHash });
+  }
+  res.json(generic);
+}));
+
+app.post('/api/auth/reset-password', passwordResetLimiter, asyncRoute(async (req, res) => {
+  const token = String(req.body?.token || '');
+  const password = String(req.body?.password || '');
+  if (token.length < 30 || password.length < 12 || password.length > 200) {
+    return res.status(400).json({ error: 'El enlace o la contraseña no son válidos. La contraseña debe tener al menos 12 caracteres.' });
+  }
+  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
+  const result = await db.query(`SELECT t.id,t.user_id FROM password_reset_tokens t
+    JOIN users u ON u.id=t.user_id WHERE t.token_hash=@hash AND t.used_at IS NULL
+    AND t.expires_at>CURRENT_TIMESTAMP AND u.is_active=1`, { hash: tokenHash });
+  if (!result.recordset.length) return res.status(400).json({ error: 'El enlace ha vencido o ya fue utilizado. Solicita uno nuevo.' });
+  const hash = await bcrypt.hash(password, 12);
+  const tx = new sql.Transaction(await db.getPool());
+  await tx.begin();
+  try {
+    let q = new sql.Request(tx);
+    q.input('hash', sql.NVarChar(255), hash).input('uid', sql.Char(36), result.recordset[0].user_id);
+    await q.query('UPDATE dbo.users SET password_hash=@hash,must_change_password=0,updated_at=SYSUTCDATETIME() WHERE id=@uid');
+    q = new sql.Request(tx);
+    q.input('id', sql.NVarChar(100), result.recordset[0].id);
+    const consumed = await q.query('UPDATE password_reset_tokens SET used_at=CURRENT_TIMESTAMP WHERE id=@id AND used_at IS NULL');
+    if (!consumed.rowsAffected[0]) throw new Error('El enlace ya fue utilizado.');
+    await tx.commit();
+  } catch (error) { await tx.rollback(); throw error; }
+  await audit(result.recordset[0].user_id, 'PASSWORD_RESET_COMPLETED', 'users', result.recordset[0].user_id);
+  res.json({ message: 'Contraseña restablecida correctamente. Ya puedes iniciar sesión.' });
 }));
 
 app.use('/api', auth);
@@ -378,7 +449,7 @@ app.post('/api/profile/password', rateLimit({ windowMs: 900000, max: 5 }), async
 
   const hash = await bcrypt.hash(newPassword, 12);
   await db.query(
-    'UPDATE dbo.users SET password_hash=@hash,updated_at=SYSUTCDATETIME() WHERE id=@id',
+    'UPDATE dbo.users SET password_hash=@hash,must_change_password=0,updated_at=SYSUTCDATETIME() WHERE id=@id',
     { hash, id: req.user.id }
   );
   await audit(req.user.id, 'PROFILE_PASSWORD_CHANGED', 'users', req.user.id);
@@ -574,7 +645,7 @@ for (const [key, c] of Object.entries(resources)) {
         )
       : key === 'clients'
         ? await db.query(
-            'SELECT *,first_name AS firstName,last_name AS lastName,vip_tier AS vipTier,vip_score AS vipScore FROM dbo.clients ORDER BY created_at DESC'
+            'SELECT c.*,c.first_name AS firstName,c.last_name AS lastName,c.vip_tier AS vipTier,c.vip_score AS vipScore,CASE WHEN EXISTS(SELECT 1 FROM dbo.users u WHERE u.client_id=c.id) THEN 1 ELSE 0 END AS hasAccount FROM dbo.clients c ORDER BY c.created_at DESC'
           )
         : await db.query(`SELECT * FROM dbo.${c.table} ORDER BY ${c.order} DESC`);
 
@@ -589,6 +660,60 @@ for (const [key, c] of Object.entries(resources)) {
 
     if (key === 'tickets' && req.user.role === 'CLIENT') {
       d.clientId = req.user.client_id;
+    }
+
+    // El alta administrativa de clientes también crea su cuenta de acceso.
+    // Ambas escrituras son atómicas para evitar clientes sin usuario asociado.
+    if (key === 'clients') {
+      const dni = String(d.dni || '').trim();
+      const firstName = String(d.firstName || '').trim();
+      const lastName = String(d.lastName || '').trim();
+      const email = String(d.email || '').trim().toLowerCase();
+      const password = String(d.password || '');
+      const phone = String(d.phone || '').trim();
+
+      if (!dni || !firstName || !lastName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ error: 'Documento, nombres, apellidos y correo válido son obligatorios.' });
+      }
+      if (password.length < 12 || password.length > 200) {
+        return res.status(400).json({ error: 'La contraseña inicial debe tener entre 12 y 200 caracteres.' });
+      }
+
+      const tx = new sql.Transaction(await db.getPool());
+      await tx.begin();
+      try {
+        const clientId = id('CLI', 'clients');
+        const userId = id('CLI', 'users');
+        const hash = await bcrypt.hash(password, 12);
+        let q = new sql.Request(tx);
+        q.input('id', sql.Char(36), clientId)
+          .input('dni', sql.NVarChar(60), dni)
+          .input('fn', sql.NVarChar(120), firstName)
+          .input('ln', sql.NVarChar(120), lastName)
+          .input('email', sql.NVarChar(190), email)
+          .input('phone', sql.NVarChar(60), phone || null)
+          .input('consent', sql.Bit, !!d.consentMarketing);
+        await q.query(`INSERT dbo.clients(id,dni,first_name,last_name,email,phone,consent_marketing,vip_tier,vip_score,created_at,updated_at)
+          VALUES(@id,@dni,@fn,@ln,@email,@phone,@consent,'SILVER',0,SYSUTCDATETIME(),SYSUTCDATETIME())`);
+
+        q = new sql.Request(tx);
+        q.input('id', sql.Char(36), userId)
+          .input('name', sql.NVarChar(160), `${firstName} ${lastName}`)
+          .input('email', sql.NVarChar(190), email)
+          .input('hash', sql.NVarChar(255), hash)
+          .input('cid', sql.Char(36), clientId);
+        await q.query(`INSERT dbo.users(id,name,email,password_hash,role,client_id,is_active,must_change_password,created_at,updated_at)
+          VALUES(@id,@name,@email,@hash,'CLIENT',@cid,1,1,SYSUTCDATETIME(),SYSUTCDATETIME())`);
+        await tx.commit();
+        await audit(req.user.id, 'CLIENT_AND_ACCOUNT_CREATED', 'clients', clientId);
+        return res.status(201).json({ id: clientId, userId, message: 'Cliente y cuenta de acceso creados correctamente.' });
+      } catch (e) {
+        await tx.rollback();
+        if (e.number === 2601 || e.number === 2627 || e.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+          return res.status(409).json({ error: 'El documento o correo ya está registrado.' });
+        }
+        throw e;
+      }
     }
 
     if (key === 'reservations') {
@@ -797,6 +922,58 @@ app.patch('/api/reservations/:rid/status', roles('ADMIN', 'EMPLOYEE'), asyncRout
 
   await audit(req.user.id, 'RESERVATION_STATUS_UPDATED', 'reservations', req.params.rid);
   res.json({ message: 'Estado de reserva actualizado' });
+}));
+
+app.post('/api/clients/:cid/account', roles('ADMIN'), asyncRoute(async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ error: 'Introduce un correo electrónico válido.' });
+  }
+  if (password.length < 12 || password.length > 200) {
+    return res.status(400).json({ error: 'La contraseña debe tener entre 12 y 200 caracteres.' });
+  }
+  const tx = new sql.Transaction(await db.getPool());
+  await tx.begin();
+  try {
+    const lookup = new sql.Request(tx);
+    lookup.input('cid', sql.Char(36), req.params.cid);
+    const found = await lookup.query('SELECT id,first_name,last_name,email FROM dbo.clients WHERE id=@cid');
+    if (!found.recordset.length) {
+      await tx.rollback();
+      return res.status(404).json({ error: 'Cliente no encontrado.' });
+    }
+    const client = found.recordset[0];
+    const existing = new sql.Request(tx);
+    existing.input('cid', sql.Char(36), req.params.cid);
+    const linked = await existing.query('SELECT id FROM dbo.users WHERE client_id=@cid');
+    if (linked.recordset.length) {
+      await tx.rollback();
+      return res.status(409).json({ error: 'Este cliente ya tiene una cuenta de acceso.' });
+    }
+    const userId = id('CLI', 'users');
+    const hash = await bcrypt.hash(password, 12);
+    const q = new sql.Request(tx);
+    q.input('id', sql.Char(36), userId)
+      .input('name', sql.NVarChar(160), `${client.first_name} ${client.last_name}`)
+      .input('email', sql.NVarChar(190), email)
+      .input('hash', sql.NVarChar(255), hash)
+      .input('cid', sql.Char(36), req.params.cid);
+    await q.query(`INSERT dbo.users(id,name,email,password_hash,role,client_id,is_active,must_change_password,created_at,updated_at)
+      VALUES(@id,@name,@email,@hash,'CLIENT',@cid,1,1,SYSUTCDATETIME(),SYSUTCDATETIME())`);
+    const update = new sql.Request(tx);
+    update.input('email', sql.NVarChar(190), email).input('cid', sql.Char(36), req.params.cid);
+    await update.query('UPDATE dbo.clients SET email=@email,updated_at=SYSUTCDATETIME() WHERE id=@cid');
+    await tx.commit();
+    await audit(req.user.id, 'CLIENT_ACCOUNT_CREATED', 'clients', req.params.cid);
+    res.status(201).json({ message: 'Cuenta de acceso creada correctamente.', userId });
+  } catch (e) {
+    await tx.rollback();
+    if (e.number === 2601 || e.number === 2627 || e.code === 'SQLITE_CONSTRAINT_UNIQUE') {
+      return res.status(409).json({ error: 'Ese correo ya está asociado a otra cuenta.' });
+    }
+    throw e;
+  }
 }));
 
 app.get('/api/clients/:cid', roles('ADMIN', 'EMPLOYEE', 'MARKETING', 'CLIENT'), asyncRoute(async (req, res) => {
@@ -1917,8 +2094,27 @@ app.use((err, req, res, next) => {
   res.status(500).json({ error: 'Error interno del servidor' });
 });
 
+
+function startAutomaticBackups() {
+  const configuredHours = Number(process.env.BACKUP_INTERVAL_HOURS || 24);
+  const intervalHours = Number.isFinite(configuredHours) ? Math.max(6, configuredHours) : 24;
+  const intervalMs = intervalHours * 60 * 60 * 1000;
+  const run = () => {
+    try {
+      const { createBackup } = require('../scripts/backup-sqlite');
+      db.getDatabase();
+      const result = createBackup();
+      console.log(`Respaldo SQLite creado: ${result.file}`);
+    } catch (error) { console.error('Error al crear respaldo SQLite:', error.message); }
+  };
+  run();
+  const timer = setInterval(run, intervalMs);
+  timer.unref();
+}
+
 const server = app.listen(PORT, process.env.HOST || '0.0.0.0', () => {
   console.log(`CRM Atlantic City: http://localhost:${PORT}`);
+  startAutomaticBackups();
   // Reconciliación segura al arrancar: revoca beneficios disponibles que no coinciden
   // con el nivel actual y asigna los beneficios activos elegibles sin duplicarlos.
   (async () => {
