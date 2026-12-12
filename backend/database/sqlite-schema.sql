@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS users (
  email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
  role TEXT NOT NULL CONSTRAINT DF_users_role DEFAULT 'CLIENT'
    CONSTRAINT CK_users_role CHECK (role IN ('ADMIN','EMPLOYEE','MARKETING','CLIENT')),
- client_id TEXT NULL, is_active INTEGER NOT NULL CONSTRAINT DF_users_active DEFAULT 1, must_change_password INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+ client_id TEXT NULL, is_active INTEGER NOT NULL CONSTRAINT DF_users_active DEFAULT 1, must_change_password INTEGER NOT NULL DEFAULT 0, firebase_uid TEXT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
  CONSTRAINT FK_users_clients FOREIGN KEY(client_id) REFERENCES clients(id)
 );
 CREATE TABLE IF NOT EXISTS clients (

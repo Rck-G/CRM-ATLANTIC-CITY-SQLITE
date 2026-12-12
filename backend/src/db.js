@@ -19,6 +19,9 @@ function getDatabase() {
   if (!userColumns.includes('must_change_password')) {
     database.exec('ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0');
   }
+  if (!userColumns.includes('firebase_uid')) {
+    database.exec('ALTER TABLE users ADD COLUMN firebase_uid TEXT NULL');
+  }
   return database;
 }
 function translate(sqlText) {

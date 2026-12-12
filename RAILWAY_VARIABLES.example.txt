@@ -10,3 +10,7 @@ INTEGRATION_WEBHOOK_SECRET=<generar otro secreto aleatorio independiente>
 
 Crear un Volume y montarlo en /data antes de iniciar el servicio.
 No configurar FRONTEND_ORIGIN salvo que el frontend se aloje en otro dominio.
+
+# Firebase Authentication
+FIREBASE_PROJECT_ID=crm-atlantic-city
+FIREBASE_SERVICE_ACCOUNT_JSON=<pegar aquí el JSON completo de Firebase Admin SDK en una sola línea>

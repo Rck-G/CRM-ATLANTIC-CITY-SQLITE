@@ -181,3 +181,30 @@ Esta versión amplía los dashboards de `ADMIN`, `MARKETING` y `EMPLOYEE` median
 - Respaldos SQLite automáticos: configura `SQLITE_FILE=/data/atlantic_crm.db` y `BACKUP_DIR=/data/backups` en Railway. Se genera un respaldo al iniciar y luego cada 24 horas; se conservan 30 días por defecto. El directorio debe estar en un volumen persistente o replicarse externamente para sobrevivir a la pérdida del volumen.
 - Ejecuta `npm run backup:sqlite` para crear y verificar un respaldo manual.
 - No compartas `backend/.env`; utiliza `backend/.env.example` como plantilla y define secretos en Railway Variables.
+
+## Migración de autenticación a Firebase
+
+La autenticación web usa Firebase Authentication (correo y contraseña). SQLite conserva los perfiles, roles, clientes y demás información del CRM. El backend verifica los ID tokens con Firebase Admin SDK y vincula cada identidad por correo al usuario local.
+
+### Variables privadas en Railway
+
+- `FIREBASE_PROJECT_ID=crm-atlantic-city`
+- `FIREBASE_SERVICE_ACCOUNT_JSON`: contenido completo del JSON de Firebase Admin SDK, guardado como variable privada. No subir este archivo a GitHub ni incluirlo en el ZIP.
+
+### Primera entrada de usuarios existentes
+
+1. Desplegar esta versión y configurar las dos variables Firebase en Railway.
+2. Cada usuario existente inicia sesión una vez con su correo y contraseña actuales. El backend verifica la contraseña bcrypt existente y crea/vincula su identidad Firebase.
+3. A partir de ese momento, los siguientes inicios de sesión y los enlaces de recuperación se gestionan con Firebase Authentication.
+4. Las cuentas creadas por el administrador también se vinculan al primer inicio de sesión.
+
+Las contraseñas bcrypt existentes no se pueden importar como contraseñas de Firebase. Por ello, la primera entrada requiere la contraseña actual. Si una cuenta ya fue vinculada a Firebase y su contraseña se restableció allí, el backend utiliza la identidad Firebase vinculada y no vuelve a exigir el hash antiguo.
+
+Durante la transición se siguen aceptando temporalmente JWT locales anteriores para no cortar sesiones existentes. No borrar el volumen SQLite ni retirar `JWT_SECRET` durante esta transición.
+
+El correo de recuperación se envía desde Firebase. Revisa Authentication > Plantillas para personalizar el remitente y el contenido. Los usuarios deben haber completado su primera vinculación antes de poder recuperar su contraseña mediante Firebase.
+
+
+## Actualización 2.2.0 — Firebase Authentication
+
+Se incorpora Firebase Authentication con vinculación progresiva de cuentas locales y verificación de ID tokens en el backend. SQLite sigue siendo la base de datos funcional del CRM. Consulte la sección “Migración de autenticación a Firebase” antes del despliegue.

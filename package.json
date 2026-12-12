@@ -1,13 +1,13 @@
 {
   "name": "crm-atlantic-city",
-  "version": "2.0.0",
+  "version": "2.2.0",
   "private": true,
   "description": "CRM Atlantic City - centros de operaciones multirol y sistema de temas unificado",
   "main": "backend/src/app.js",
   "scripts": {
     "start": "node backend/src/app.js",
     "dev": "nodemon backend/src/app.js",
-    "check": "node --check backend/src/app.js && node --check backend/src/db.js && node --check backend/scripts/seed-demo.js && node --check backend/scripts/test-sqlite.js && node --check backend/scripts/setup.js && node --check backend/scripts/restore-sqlite.js && node --check frontend/js/app.js && node --check backend/scripts/backup-sqlite.js",
+    "check": "node --check backend/src/app.js && node --check backend/src/db.js && node --check backend/scripts/seed-demo.js && node --check backend/scripts/test-sqlite.js && node --check backend/scripts/setup.js && node --check backend/scripts/restore-sqlite.js && node --check frontend/js/firebase-config.js && node --check frontend/js/app.js && node --check backend/scripts/backup-sqlite.js",
     "seed:demo": "node backend/scripts/seed-demo.js",
     "test:sqlite": "node backend/scripts/test-sqlite.js",
     "test": "npm run check && npm run test:sqlite",
@@ -22,7 +22,8 @@
     "express": "^4.21.2",
     "express-rate-limit": "^7.5.0",
     "helmet": "^8.0.0",
-    "jsonwebtoken": "^9.0.2"
+    "jsonwebtoken": "^9.0.2",
+    "firebase-admin": "^13.0.0"
   },
   "devDependencies": {
     "nodemon": "^3.1.7"

@@ -9,6 +9,22 @@ const cors = require('cors');
 const helmet = require('helmet');
 const rateLimit = require('express-rate-limit');
 const db = require('./db');
+const admin = require('firebase-admin');
+
+let firebaseAdminAuth = null;
+function getFirebaseAdminAuth() {
+  if (firebaseAdminAuth) return firebaseAdminAuth;
+  const raw = process.env.FIREBASE_SERVICE_ACCOUNT_JSON;
+  if (!raw) throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON no está configurada en Railway.');
+  let credentials;
+  try { credentials = JSON.parse(raw); }
+  catch { throw new Error('FIREBASE_SERVICE_ACCOUNT_JSON no contiene JSON válido.'); }
+  if (!admin.apps.length) {
+    admin.initializeApp({ credential: admin.credential.cert(credentials), projectId: process.env.FIREBASE_PROJECT_ID || credentials.project_id });
+  }
+  firebaseAdminAuth = admin.auth();
+  return firebaseAdminAuth;
+}
 
 const app = express();
 const { sql } = db;
@@ -29,10 +45,10 @@ app.use(helmet({
   contentSecurityPolicy: {
     directives: {
       defaultSrc: ["'self'"],
-      scriptSrc: ["'self'"],
       styleSrc: ["'self'", "'unsafe-inline'"],
       imgSrc: ["'self'", 'data:'],
-      connectSrc: ["'self'"],
+      connectSrc: ["'self'", 'https://identitytoolkit.googleapis.com', 'https://securetoken.googleapis.com', 'https://www.googleapis.com', 'https://firebaseinstallations.googleapis.com'],
+      scriptSrc: ["'self'", 'https://www.gstatic.com'],
       objectSrc: ["'none'"],
       baseUri: ["'self'"],
       frameAncestors: ["'none'"],
@@ -66,15 +82,21 @@ const auth = asyncRoute(async (req, res, next) => {
   if (!h.startsWith('Bearer ')) return res.status(401).json({ error: 'Sesión no válida' });
 
   try {
-    const p = jwt.verify(h.slice(7), process.env.JWT_SECRET);
-    const r = await db.query(
-      'SELECT id,name,email,role,client_id,must_change_password FROM dbo.users WHERE id=@id AND is_active=1',
-      { id: p.sub }
-    );
-    if (!r.recordset.length) {
-      return res.status(401).json({ error: 'Usuario inactivo o inexistente' });
+    let identity;
+    try {
+      const decoded = await getFirebaseAdminAuth().verifyIdToken(h.slice(7));
+      identity = { firebase: true, email: String(decoded.email || '').toLowerCase(), uid: decoded.uid };
+    } catch (firebaseError) {
+      // Compatibilidad temporal: sesiones JWT antiguas siguen funcionando durante el despliegue.
+      const p = jwt.verify(h.slice(7), process.env.JWT_SECRET);
+      identity = { firebase: false, id: p.sub };
     }
+    const r = identity.firebase
+      ? await db.query('SELECT id,name,email,role,client_id,must_change_password,firebase_uid FROM dbo.users WHERE lower(email)=@email AND is_active=1', { email: identity.email })
+      : await db.query('SELECT id,name,email,role,client_id,must_change_password,firebase_uid FROM dbo.users WHERE id=@id AND is_active=1', { id: identity.id });
+    if (!r.recordset.length) return res.status(401).json({ error: 'Usuario inactivo o no vinculado al CRM' });
     req.user = r.recordset[0];
+    req.user.firebase_uid = identity.uid || req.user.firebase_uid || null;
     if (Number(req.user.must_change_password) === 1 && !(req.method === 'POST' && req.path === '/profile/password') && !(req.method === 'GET' && req.path === '/auth/me') && !(req.method === 'POST' && req.path === '/auth/logout')) {
       return res.status(403).json({ error: 'Debes cambiar tu contraseña inicial antes de continuar.', code: 'PASSWORD_CHANGE_REQUIRED' });
     }
@@ -182,6 +204,31 @@ app.post('/api/auth/login', rateLimit({
   res.json({ token: sign(user), user, mustChangePassword: Number(u.must_change_password) === 1 });
 }));
 
+// Vincula una cuenta local existente con Firebase en su primer acceso.
+app.post('/api/auth/migrate-login', rateLimit({ windowMs: 900000, max: 8, standardHeaders: true, legacyHeaders: false }), asyncRoute(async (req, res) => {
+  const email = String(req.body?.email || '').trim().toLowerCase();
+  const password = String(req.body?.password || '');
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !password) return res.status(400).json({ error: 'Correo y contraseña requeridos.' });
+  const found = await db.query('SELECT id,password_hash,is_active,firebase_uid FROM dbo.users WHERE lower(email)=@email', { email });
+  const user = found.recordset[0];
+  if (!user || !user.is_active) return res.status(401).json({ error: 'Correo o contraseña incorrectos.' });
+  const auth = getFirebaseAdminAuth();
+  let firebaseUser;
+  try {
+    firebaseUser = await auth.getUserByEmail(email);
+    if (!user.firebase_uid) {
+      if (!await bcrypt.compare(password, user.password_hash)) return res.status(401).json({ error: 'Correo o contraseña incorrectos.' });
+      await auth.updateUser(firebaseUser.uid, { password, disabled: false });
+    }
+  } catch (error) {
+    if (error.code !== 'auth/user-not-found') throw error;
+    if (!await bcrypt.compare(password, user.password_hash)) return res.status(401).json({ error: 'Correo o contraseña incorrectos.' });
+    firebaseUser = await auth.createUser({ email, password, emailVerified: false, disabled: false });
+  }
+  await db.query('UPDATE dbo.users SET firebase_uid=@uid,updated_at=SYSUTCDATETIME() WHERE id=@id', { uid: firebaseUser.uid, id: user.id });
+  res.json({ migrated: true, message: 'Cuenta local verificada. Continúa con el acceso de Firebase.' });
+}));
+
 app.get('/api/auth/me', auth, (req, res) => res.json(req.user));
 app.post('/api/auth/logout', auth, (req, res) => res.json({
   message: 'Sesión cerrada. Elimine el token del cliente.'
@@ -262,70 +309,6 @@ app.post('/api/auth/register', rateLimit({
   }
 }));
 
-
-// Recuperación de contraseña: respuesta genérica, token aleatorio de un solo uso y expiración corta.
-const passwordResetLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 5, standardHeaders: true, legacyHeaders: false });
-app.post('/api/auth/forgot-password', passwordResetLimiter, asyncRoute(async (req, res) => {
-  const email = String(req.body?.email || '').trim().toLowerCase();
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 190) {
-    return res.status(400).json({ error: 'Introduce un correo electrónico válido.' });
-  }
-  const generic = { message: 'Si el correo corresponde a una cuenta activa, recibirás instrucciones para restablecer la contraseña.' };
-  const found = await db.query('SELECT id,email FROM dbo.users WHERE email=@email AND is_active=1', { email });
-  if (!found.recordset.length || !process.env.RESEND_API_KEY || !process.env.MAIL_FROM || !process.env.APP_URL) return res.json(generic);
-
-  const rawToken = crypto.randomBytes(32).toString('base64url');
-  const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
-  const expires = new Date(Date.now() + 30 * 60 * 1000).toISOString().slice(0, 19).replace('T', ' ');
-  await db.query('UPDATE password_reset_tokens SET used_at=CURRENT_TIMESTAMP WHERE user_id=@uid AND used_at IS NULL', { uid: found.recordset[0].id });
-  await db.query(`INSERT INTO password_reset_tokens(id,user_id,token_hash,expires_at,created_at)
-    VALUES(@id,@uid,@hash,@expires,CURRENT_TIMESTAMP)`, {
-    id: id('RST', 'password_reset_tokens'), uid: found.recordset[0].id, hash: tokenHash, expires
-  });
-  const link = `${process.env.APP_URL.replace(/\/$/, '')}/?reset=${encodeURIComponent(rawToken)}`;
-  try {
-    const mail = await fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${process.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(10000),
-      body: JSON.stringify({ from: process.env.MAIL_FROM, to: [email], subject: 'Restablece tu contraseña - Atlantic City',
-        html: `<p>Recibimos una solicitud para restablecer tu contraseña.</p><p><a href="${link}">Crear una nueva contraseña</a></p><p>El enlace vence en 30 minutos y solo puede utilizarse una vez. Si no solicitaste este cambio, ignora este mensaje.</p>` })
-    });
-    if (!mail.ok) throw new Error(`Resend respondió ${mail.status}`);
-  } catch (error) {
-    console.error('No se pudo enviar el correo de recuperación:', error.message);
-    await db.query('UPDATE password_reset_tokens SET used_at=CURRENT_TIMESTAMP WHERE token_hash=@hash', { hash: tokenHash });
-  }
-  res.json(generic);
-}));
-
-app.post('/api/auth/reset-password', passwordResetLimiter, asyncRoute(async (req, res) => {
-  const token = String(req.body?.token || '');
-  const password = String(req.body?.password || '');
-  if (token.length < 30 || password.length < 12 || password.length > 200) {
-    return res.status(400).json({ error: 'El enlace o la contraseña no son válidos. La contraseña debe tener al menos 12 caracteres.' });
-  }
-  const tokenHash = crypto.createHash('sha256').update(token).digest('hex');
-  const result = await db.query(`SELECT t.id,t.user_id FROM password_reset_tokens t
-    JOIN users u ON u.id=t.user_id WHERE t.token_hash=@hash AND t.used_at IS NULL
-    AND t.expires_at>CURRENT_TIMESTAMP AND u.is_active=1`, { hash: tokenHash });
-  if (!result.recordset.length) return res.status(400).json({ error: 'El enlace ha vencido o ya fue utilizado. Solicita uno nuevo.' });
-  const hash = await bcrypt.hash(password, 12);
-  const tx = new sql.Transaction(await db.getPool());
-  await tx.begin();
-  try {
-    let q = new sql.Request(tx);
-    q.input('hash', sql.NVarChar(255), hash).input('uid', sql.Char(36), result.recordset[0].user_id);
-    await q.query('UPDATE dbo.users SET password_hash=@hash,must_change_password=0,updated_at=SYSUTCDATETIME() WHERE id=@uid');
-    q = new sql.Request(tx);
-    q.input('id', sql.NVarChar(100), result.recordset[0].id);
-    const consumed = await q.query('UPDATE password_reset_tokens SET used_at=CURRENT_TIMESTAMP WHERE id=@id AND used_at IS NULL');
-    if (!consumed.rowsAffected[0]) throw new Error('El enlace ya fue utilizado.');
-    await tx.commit();
-  } catch (error) { await tx.rollback(); throw error; }
-  await audit(result.recordset[0].user_id, 'PASSWORD_RESET_COMPLETED', 'users', result.recordset[0].user_id);
-  res.json({ message: 'Contraseña restablecida correctamente. Ya puedes iniciar sesión.' });
-}));
 
 app.use('/api', auth);
 
@@ -443,7 +426,7 @@ app.post('/api/profile/password', rateLimit({ windowMs: 900000, max: 5 }), async
     'SELECT password_hash FROM dbo.users WHERE id=@id AND is_active=1',
     { id: req.user.id }
   );
-  if (!r.recordset.length || !await bcrypt.compare(currentPassword, r.recordset[0].password_hash)) {
+  if (!r.recordset.length || (!req.user.firebase_uid && !await bcrypt.compare(currentPassword, r.recordset[0].password_hash))) {
     return res.status(400).json({ error: 'La contraseña actual no es correcta' });
   }
 

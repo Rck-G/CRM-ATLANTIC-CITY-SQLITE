@@ -165,6 +165,7 @@ function enterApp() {
 }
 
 function logout() {
+  if (window.firebaseAuth) window.firebaseAuth.signOut().catch(() => {});
   state.token = '';
   state.user = null;
   sessionStorage.removeItem('ac_token');
@@ -1638,31 +1639,35 @@ async function openForm(key, record = null) {
 }
 
 $('login-btn').onclick = async () => {
+  const email = $('login-email').value.trim().toLowerCase();
+  const password = $('login-password').value;
   try {
-    const r = await api('/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({
-        email: $('login-email').value,
-        password: $('login-password').value,
-      }),
-    });
-    state.token = r.token;
-    state.user = r.user;
-    sessionStorage.setItem('ac_token', r.token);
-    sessionStorage.setItem('ac_user', JSON.stringify(r.user));
-    if (r.mustChangePassword) {
-      const currentPassword = $('login-password').value;
+    // Verifica la contraseña antigua en el CRM y crea la identidad Firebase
+    // únicamente la primera vez. La base de datos y el rol permanecen en SQLite.
+    await api('/auth/migrate-login', { method: 'POST', body: JSON.stringify({ email, password }) });
+    const credential = await firebaseAuth.signInWithEmailAndPassword(email, password);
+    state.token = await credential.user.getIdToken(true);
+    sessionStorage.setItem('ac_token', state.token);
+    const user = await api('/auth/me');
+    state.user = user;
+    sessionStorage.setItem('ac_user', JSON.stringify(user));
+    if (Number(user.must_change_password) === 1) {
       const nextPassword = window.prompt('Por seguridad, crea una contraseña personal nueva (mínimo 12 caracteres):');
       if (!nextPassword || nextPassword.length < 12 || nextPassword.length > 200) {
         logout();
         throw new Error('Debes establecer una contraseña de al menos 12 caracteres para continuar.');
       }
-      await api('/profile/password', { method: 'POST', body: JSON.stringify({ currentPassword, newPassword: nextPassword }) });
+      await api('/profile/password', { method: 'POST', body: JSON.stringify({ currentPassword: password, newPassword: nextPassword }) });
+      await credential.user.updatePassword(nextPassword);
+      state.token = await credential.user.getIdToken(true);
+      sessionStorage.setItem('ac_token', state.token);
       toast('Contraseña actualizada.');
     }
     enterApp();
   } catch (e) {
-    $('auth-message').textContent = e.message;
+    $('auth-message').textContent = e.code === 'auth/wrong-password' || e.code === 'auth/invalid-credential'
+      ? 'La cuenta ya está vinculada a Firebase con otra contraseña. Usa “¿Olvidaste tu contraseña?” para crear una nueva.'
+      : e.message;
   }
 };
 
@@ -1685,9 +1690,10 @@ $('register-btn').onclick = async () => {
         consentMarketing: $('reg-consent').checked,
       }),
     });
-    state.token = r.token;
+    const credential = await firebaseAuth.createUserWithEmailAndPassword($('reg-email').value.trim().toLowerCase(), $('reg-password').value);
+    state.token = await credential.user.getIdToken(true);
     state.user = r.user;
-    sessionStorage.setItem('ac_token', r.token);
+    sessionStorage.setItem('ac_token', state.token);
     sessionStorage.setItem('ac_user', JSON.stringify(r.user));
     enterApp();
   } catch (e) {
@@ -1724,18 +1730,29 @@ $('forgot-back').onclick = () => showAuth('login');
 $('reset-back').onclick = () => showAuth('login');
 $('forgot-btn').onclick = async () => {
   try {
-    const r = await fetch(API + '/auth/forgot-password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: $('forgot-email').value }) });
-    const data = await r.json(); if (!r.ok) throw new Error(data.error || 'No se pudo procesar la solicitud');
-    $('auth-message').textContent = data.message;
-  } catch (error) { $('auth-message').textContent = error.message; }
+    const email = $('forgot-email').value.trim().toLowerCase();
+    await firebaseAuth.sendPasswordResetEmail(email);
+    $('auth-message').textContent = 'Si el correo está registrado, Firebase enviará un enlace para restablecer la contraseña. Revisa también spam y promociones.';
+  } catch (error) {
+    $('auth-message').textContent = error.code === 'auth/user-not-found'
+      ? 'No encontramos una cuenta Firebase con ese correo. Si es una cuenta antigua del CRM, inicia sesión una vez con tu contraseña anterior para migrarla.'
+      : (error.message || 'No se pudo enviar el correo de recuperación.');
+  }
 };
+
 $('reset-btn').onclick = async () => {
   try {
-    const r = await fetch(API + '/auth/reset-password', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token: $('reset-token').value, password: $('reset-password').value }) });
-    const data = await r.json(); if (!r.ok) throw new Error(data.error || 'No se pudo restablecer la contraseña');
-    showAuth('login'); $('auth-message').textContent = data.message; history.replaceState({}, '', location.pathname);
-  } catch (error) { $('auth-message').textContent = error.message; }
+    const params = new URLSearchParams(location.search);
+    const code = params.get('oobCode');
+    if (!code) throw new Error('El enlace de recuperación no es válido. Solicita uno nuevo.');
+    await firebaseAuth.verifyPasswordResetCode(code);
+    await firebaseAuth.confirmPasswordReset(code, $('reset-password').value);
+    showAuth('login');
+    $('auth-message').textContent = 'Contraseña actualizada correctamente. Ya puedes iniciar sesión.';
+    history.replaceState({}, '', location.pathname);
+  } catch (error) { $('auth-message').textContent = error.message || 'No se pudo restablecer la contraseña.'; }
 };
+
 
 $('show-register').onclick = () => showAuth('register');
 $('show-login').onclick = () => showAuth('login');
@@ -1758,10 +1775,12 @@ $('sidebar-profile').onclick = () => navigate('profile');
 
 checkBootstrapStatus();
 
-const resetTokenFromUrl = new URLSearchParams(location.search).get('reset');
-if (resetTokenFromUrl) { $('reset-token').value = resetTokenFromUrl; showAuth('reset'); }
+const initialParams = new URLSearchParams(location.search);
+const resetTokenFromUrl = initialParams.get('reset');
+const firebaseReset = initialParams.get('mode') === 'resetPassword' && initialParams.has('oobCode');
+if (resetTokenFromUrl || firebaseReset) { if (resetTokenFromUrl) $('reset-token').value = resetTokenFromUrl; showAuth('reset'); }
 
-if (!resetTokenFromUrl && state.token && state.user) {
+if (!resetTokenFromUrl && !firebaseReset && state.token && state.user) {
   api('/auth/me')
     .then(u => {
       state.user = { ...state.user, ...u };
