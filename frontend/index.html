@@ -2,8 +2,8 @@
 <html lang="es">
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#101010"><meta name="application-version" content="2.2.0">
-  <title>Atlantic City CRM · 2.2.0</title>
+  <meta name="theme-color" content="#101010"><meta name="application-version" content="2.2.2">
+  <title>Atlantic City CRM · 2.2.2</title>
   <script>
     (function () {
       try {
@@ -29,6 +29,13 @@
         <button class="link-btn" id="show-forgot">¿Olvidaste tu contraseña?</button>
         <button class="link-btn" id="show-register">Crear cuenta de cliente</button>
         <button class="link-btn subtle-link" id="show-bootstrap">Configurar primer administrador</button>
+      </div>
+      <div id="change-password-form" class="form-stack hidden">
+        <p class="muted">Por seguridad, debes crear una contraseña personal antes de acceder al CRM.</p>
+        <label>Nueva contraseña (mínimo 12 caracteres)<input id="first-new-password" type="password" minlength="12" maxlength="200" autocomplete="new-password" required></label>
+        <label>Confirmar nueva contraseña<input id="first-confirm-password" type="password" minlength="12" maxlength="200" autocomplete="new-password" required></label>
+        <button class="btn primary full" id="change-first-password-btn" type="button">Guardar nueva contraseña</button>
+        <button class="link-btn" id="change-password-logout" type="button">Cerrar sesión</button>
       </div>
       <div id="register-form" class="form-stack hidden">
         <div class="two-col"><label>Nombres<input id="reg-first"></label><label>Apellidos<input id="reg-last"></label></div>

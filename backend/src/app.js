@@ -138,7 +138,7 @@ async function audit(u, action, resource, rid, outcome = 'SUCCESS') {
 
 app.get('/api/health', asyncRoute(async (req, res) => {
   const h = await db.health();
-  res.status(h.ok ? 200 : 503).json({ ...h, version: '2.0.0' });
+  res.status(h.ok ? 200 : 503).json({ ...h, version: '2.2.2' });
 }));
 
 app.get('/api/auth/bootstrap-status', asyncRoute(async (req, res) => {
@@ -426,7 +426,20 @@ app.post('/api/profile/password', rateLimit({ windowMs: 900000, max: 5 }), async
     'SELECT password_hash FROM dbo.users WHERE id=@id AND is_active=1',
     { id: req.user.id }
   );
-  if (!r.recordset.length || (!req.user.firebase_uid && !await bcrypt.compare(currentPassword, r.recordset[0].password_hash))) {
+  if (!r.recordset.length) {
+    return res.status(400).json({ error: 'No se encontró una cuenta activa para actualizar.' });
+  }
+
+  if (req.user.firebase_uid) {
+    try {
+      await getFirebaseAdminAuth().updateUser(req.user.firebase_uid, { password: newPassword });
+    } catch (error) {
+      if (['auth/invalid-password', 'auth/weak-password'].includes(error.code)) {
+        return res.status(400).json({ error: 'Firebase rechazó la contraseña. Usa al menos 12 caracteres.' });
+      }
+      throw error;
+    }
+  } else if (!await bcrypt.compare(currentPassword, r.recordset[0].password_hash)) {
     return res.status(400).json({ error: 'La contraseña actual no es correcta' });
   }
 

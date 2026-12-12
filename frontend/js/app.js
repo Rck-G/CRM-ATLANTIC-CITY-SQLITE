@@ -93,11 +93,12 @@ async function api(path, opts = {}) {
 }
 
 let bootstrapAvailable = true;
+let pendingInitialPassword = '';
 
 function showAuth(which = 'login') {
   if (which === 'bootstrap' && !bootstrapAvailable) which = 'login';
 
-  ['login-form', 'register-form', 'bootstrap-form', 'forgot-form', 'reset-form'].forEach(id => {
+  ['login-form', 'change-password-form', 'register-form', 'bootstrap-form', 'forgot-form', 'reset-form'].forEach(id => {
     $(id).classList.toggle('hidden', id !== `${which}-form`);
   });
 
@@ -109,6 +110,8 @@ function showAuth(which = 'login') {
         ? 'Recuperar contraseña'
         : which === 'reset'
           ? 'Crear nueva contraseña'
+        : which === 'change-password'
+          ? 'Actualiza tu contraseña'
       : 'Bienvenido al CRM';
 
   $('auth-subtitle').textContent = which === 'register'
@@ -119,6 +122,8 @@ function showAuth(which = 'login') {
         ? 'Te enviaremos instrucciones si el correo está asociado a una cuenta activa.'
         : which === 'reset'
           ? 'El enlace es de un solo uso y vence en 30 minutos.'
+          : which === 'change-password'
+            ? 'Este paso es obligatorio para proteger tu cuenta.'
       : 'Ingresa para administrar clientes y operaciones.';
 
   $('auth-message').textContent = '';
@@ -1652,16 +1657,13 @@ $('login-btn').onclick = async () => {
     state.user = user;
     sessionStorage.setItem('ac_user', JSON.stringify(user));
     if (Number(user.must_change_password) === 1) {
-      const nextPassword = window.prompt('Por seguridad, crea una contraseña personal nueva (mínimo 12 caracteres):');
-      if (!nextPassword || nextPassword.length < 12 || nextPassword.length > 200) {
-        logout();
-        throw new Error('Debes establecer una contraseña de al menos 12 caracteres para continuar.');
-      }
-      await api('/profile/password', { method: 'POST', body: JSON.stringify({ currentPassword: password, newPassword: nextPassword }) });
-      await credential.user.updatePassword(nextPassword);
-      state.token = await credential.user.getIdToken(true);
-      sessionStorage.setItem('ac_token', state.token);
-      toast('Contraseña actualizada.');
+      pendingInitialPassword = password;
+      $('login-password').value = '';
+      $('first-new-password').value = '';
+      $('first-confirm-password').value = '';
+      showAuth('change-password');
+      $('auth-message').textContent = 'Debes guardar una nueva contraseña para continuar.';
+      return;
     }
     enterApp();
   } catch (e) {
@@ -1669,6 +1671,44 @@ $('login-btn').onclick = async () => {
       ? 'La cuenta ya está vinculada a Firebase con otra contraseña. Usa “¿Olvidaste tu contraseña?” para crear una nueva.'
       : e.message;
   }
+};
+
+$('change-first-password-btn').onclick = async () => {
+  const nextPassword = $('first-new-password').value;
+  const confirmation = $('first-confirm-password').value;
+  if (nextPassword.length < 12 || nextPassword.length > 200) {
+    $('auth-message').textContent = 'La nueva contraseña debe tener entre 12 y 200 caracteres.';
+    return;
+  }
+  if (nextPassword !== confirmation) {
+    $('auth-message').textContent = 'Las contraseñas no coinciden.';
+    return;
+  }
+  try {
+    $('change-first-password-btn').disabled = true;
+    $('auth-message').textContent = 'Actualizando contraseña…';
+    await api('/profile/password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword: pendingInitialPassword, newPassword: nextPassword }),
+    });
+    // El token ID actual sigue siendo válido tras el cambio de contraseña de Firebase.
+    state.user = await api('/auth/me');
+    sessionStorage.setItem('ac_user', JSON.stringify(state.user));
+    pendingInitialPassword = '';
+    $('first-new-password').value = '';
+    $('first-confirm-password').value = '';
+    toast('Contraseña actualizada correctamente.');
+    enterApp();
+  } catch (e) {
+    $('auth-message').textContent = e.message || 'No se pudo actualizar la contraseña.';
+  } finally {
+    $('change-first-password-btn').disabled = false;
+  }
+};
+
+$('change-password-logout').onclick = () => {
+  pendingInitialPassword = '';
+  logout();
 };
 
 $('register-btn').onclick = async () => {
@@ -1785,7 +1825,12 @@ if (!resetTokenFromUrl && !firebaseReset && state.token && state.user) {
     .then(u => {
       state.user = { ...state.user, ...u };
       sessionStorage.setItem('ac_user', JSON.stringify(state.user));
-      enterApp();
+      if (Number(state.user.must_change_password) === 1) {
+        showAuth('change-password');
+        $('auth-message').textContent = 'Debes guardar una nueva contraseña para continuar.';
+      } else {
+        enterApp();
+      }
     })
     .catch(logout);
 } else {
