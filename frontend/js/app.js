@@ -1646,11 +1646,29 @@ async function openForm(key, record = null) {
 $('login-btn').onclick = async () => {
   const email = $('login-email').value.trim().toLowerCase();
   const password = $('login-password').value;
+  if (!email || !password) {
+    $('auth-message').textContent = 'Escribe tu correo y contraseña.';
+    return;
+  }
+  $('login-btn').disabled = true;
+  $('auth-message').textContent = 'Verificando acceso…';
   try {
-    // Verifica la contraseña antigua en el CRM y crea la identidad Firebase
-    // únicamente la primera vez. La base de datos y el rol permanecen en SQLite.
-    await api('/auth/migrate-login', { method: 'POST', body: JSON.stringify({ email, password }) });
-    const credential = await firebaseAuth.signInWithEmailAndPassword(email, password);
+    let credential;
+    try {
+      // Primero se intenta Firebase. Así no se consume el límite de migración
+      // en cada inicio de sesión de usuarios que ya están vinculados.
+      credential = await firebaseAuth.signInWithEmailAndPassword(email, password);
+    } catch (firebaseError) {
+      // Solo una cuenta que todavía no existe en Firebase pasa por la migración.
+      // Nunca se intenta migrar ante contraseña incorrecta o bloqueo de Firebase.
+      if (firebaseError.code !== 'auth/user-not-found') throw firebaseError;
+      await api('/auth/migrate-login', {
+        method: 'POST',
+        body: JSON.stringify({ email, password }),
+      });
+      credential = await firebaseAuth.signInWithEmailAndPassword(email, password);
+    }
+
     state.token = await credential.user.getIdToken(true);
     sessionStorage.setItem('ac_token', state.token);
     const user = await api('/auth/me');
@@ -1662,14 +1680,22 @@ $('login-btn').onclick = async () => {
       $('first-new-password').value = '';
       $('first-confirm-password').value = '';
       showAuth('change-password');
-      $('auth-message').textContent = 'Debes guardar una nueva contraseña para continuar.';
+      $('auth-message').textContent = 'Debes crear y guardar una nueva contraseña para continuar.';
       return;
     }
     enterApp();
   } catch (e) {
-    $('auth-message').textContent = e.code === 'auth/wrong-password' || e.code === 'auth/invalid-credential'
-      ? 'La cuenta ya está vinculada a Firebase con otra contraseña. Usa “¿Olvidaste tu contraseña?” para crear una nueva.'
-      : e.message;
+    if (e.status === 429 || /Error 429|Too many requests/i.test(e.message || '')) {
+      $('auth-message').textContent = 'Se alcanzó el límite temporal de intentos. Espera 15 minutos antes de volver a intentarlo.';
+    } else if (e.code === 'auth/too-many-requests') {
+      $('auth-message').textContent = 'Firebase bloqueó temporalmente los intentos. Espera un momento y vuelve a intentarlo más tarde.';
+    } else if (e.code === 'auth/wrong-password' || e.code === 'auth/invalid-credential') {
+      $('auth-message').textContent = 'La contraseña no coincide con la cuenta de Firebase. Usa “¿Olvidaste tu contraseña?” para restablecerla.';
+    } else {
+      $('auth-message').textContent = e.message || 'No se pudo iniciar sesión.';
+    }
+  } finally {
+    $('login-btn').disabled = false;
   }
 };
 

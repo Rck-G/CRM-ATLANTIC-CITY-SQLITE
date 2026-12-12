@@ -138,7 +138,7 @@ async function audit(u, action, resource, rid, outcome = 'SUCCESS') {
 
 app.get('/api/health', asyncRoute(async (req, res) => {
   const h = await db.health();
-  res.status(h.ok ? 200 : 503).json({ ...h, version: '2.2.2' });
+  res.status(h.ok ? 200 : 503).json({ ...h, version: '2.2.3' });
 }));
 
 app.get('/api/auth/bootstrap-status', asyncRoute(async (req, res) => {
@@ -205,7 +205,7 @@ app.post('/api/auth/login', rateLimit({
 }));
 
 // Vincula una cuenta local existente con Firebase en su primer acceso.
-app.post('/api/auth/migrate-login', rateLimit({ windowMs: 900000, max: 8, standardHeaders: true, legacyHeaders: false }), asyncRoute(async (req, res) => {
+app.post('/api/auth/migrate-login', rateLimit({ windowMs: 900000, max: 8, standardHeaders: true, legacyHeaders: false, handler: (req, res) => res.status(429).json({ error: 'Se alcanzó el límite temporal de intentos de vinculación. Espera 15 minutos antes de volver a intentarlo.', code: 'LOGIN_MIGRATION_RATE_LIMIT' }) }), asyncRoute(async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase();
   const password = String(req.body?.password || '');
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !password) return res.status(400).json({ error: 'Correo y contraseña requeridos.' });
