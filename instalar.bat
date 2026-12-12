@@ -5,9 +5,9 @@ echo ============================================
 echo   CRM ATLANTIC CITY - SQLITE EDITION
 echo ============================================
 where node >nul 2>nul
-if errorlevel 1 (echo Instale Node.js 22.13 o superior desde https://nodejs.org/ & pause & exit /b 1)
-node -e "const v=process.versions.node.split('.').map(Number);if(v[0]<22||(v[0]===22&&v[1]<13))process.exit(1)"
-if errorlevel 1 (echo Se requiere Node.js 22.13 o superior. & pause & exit /b 1)
+if errorlevel 1 (echo Instale Node.js 24.12 o superior desde https://nodejs.org/ & pause & exit /b 1)
+node -e "const v=process.versions.node.split('.').map(Number);if(v[0]<24||(v[0]===24&&v[1]<12))process.exit(1)"
+if errorlevel 1 (echo Se requiere Node.js 24.12 o superior. & pause & exit /b 1)
 where npm >nul 2>nul
 if errorlevel 1 (echo npm no esta disponible. & pause & exit /b 1)
 echo Preparando configuracion local...
